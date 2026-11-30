@@ -24,12 +24,13 @@ def renewal_origin():
 class RenewalMail:
     def __init__(self):
         self.host = os.environ["BOOKKER_SMTP_HOST"]
-        self.port = int(os.environ.get("BOOKKER_SMTP_PORT", "465"))
+        self.port = int(os.environ.get("BOOKKER_SMTP_PORT") or "465")
         self.sender = os.environ["BOOKKER_SMTP_FROM"]
         self.recipient = os.environ["BOOKKER_SMTP_TO"]
         self.login = os.environ.get("BOOKKER_SMTP_USER")
         self.password = os.environ.get("BOOKKER_SMTP_PASSWORD")
-        if not all((self.host, self.sender, self.recipient)) or bool(self.login) != bool(self.password):
+        if (not all((self.host, self.sender, self.recipient)) or not 1 <= self.port <= 65535
+                or bool(self.login) != bool(self.password)):
             raise ValueError("Incomplete SMTP settings")
         self.link = renewal_origin() + "/"
 
@@ -58,7 +59,9 @@ class RenewalMail:
         with smtplib.SMTP_SSL(self.host, self.port, timeout=8, context=ssl.create_default_context()) as smtp:
             if self.login:
                 smtp.login(self.login, self.password)
-            smtp.send_message(mail)
+            refused = smtp.send_message(mail)
+            if refused:
+                raise smtplib.SMTPRecipientsRefused(refused)
 
 
 def session_generation(session):
@@ -82,7 +85,8 @@ def alert_expiry(session, generation, occurrence, make_mail):
     claim = session.parent / f"expiry-{generation}.json"
     try:
         # Claim before SMTP so concurrent workers and interrupted sends cannot duplicate an alert.
-        write_json(claim, {"target_date": occurrence.target.isoformat()}, exclusive=True)
+        target = occurrence.target.isoformat() if occurrence else None
+        write_json(claim, {"target_date": target}, exclusive=True)
     except FileExistsError:
         return "suppressed"
     try:

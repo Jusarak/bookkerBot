@@ -6,6 +6,7 @@ import io
 import json
 import os
 import selectors
+import smtplib
 import socket
 import stat
 import sys
@@ -19,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import parking_api
 import parking_renewal
 import parking_release
+import parking_viewer
 import test_parking_api
 
 IDENTITY = "operator@example.test"
@@ -330,6 +332,42 @@ class MobileEntryPointTests(unittest.TestCase):
         fake.fresh.close.assert_awaited_once()
         fake.login_context.close.assert_awaited_once()
 
+    def test_phone_waits_for_release_to_finish_before_installing_session(self):
+        fake = FakePlaywright()
+        fake.signed_in = True
+
+        def scenario():
+            self.request("POST", "/start")
+            attempt = self.wait_phase("sign_in")["attempt"]
+            with parking_renewal.session_lock(self.session.with_suffix(".lock")):
+                self.request("POST", "/finish", {"attempt": attempt})
+                for _ in range(100):
+                    if fake.fresh.close.await_count:
+                        break
+                    time.sleep(0.01)
+                fake.fresh.close.assert_awaited_once()
+                self.wait_phase("verifying")
+                self.assert_original()
+            self.wait_phase("verified")
+            self.assertEqual(json.loads(self.session.read_bytes()), GOOD)
+
+        self.run_mobile(scenario, fake=fake)
+
+    def test_missing_bookker_headers_are_retryable_and_entra_redirect_is_immediate(self):
+        for location, expected in ((BOOKKER, parking_viewer.SignInIncomplete),
+                                   (parking_viewer.MICROSOFT + "/fixture", parking_viewer.SignInRequired)):
+            with self.subTest(location=location):
+                fake = FakePlaywright()
+                fake.verified_page.url = location
+                with (patch.dict(sys.modules, fake.modules),
+                      patch.object(fake, "next_browser", return_value=fake.validation_browser),
+                      self.assertRaises(expected) as caught):
+                    asyncio.run(parking_viewer.validate_session(BOOKKER, BAD))
+                self.assertIs(type(caught.exception), expected)
+                if expected is parking_viewer.SignInRequired:
+                    fake.verified_page.wait_for_timeout.assert_not_called()
+                fake.validation_browser.close.assert_awaited_once()
+
     def test_cancel_during_validation_closes_both_contexts_without_installing(self):
         fake = FakePlaywright()
         fake.signed_in = True
@@ -362,6 +400,7 @@ class MobileEntryPointTests(unittest.TestCase):
         scheduled.expired = True
         smtp_factory = MagicMock()
         smtp = smtp_factory.return_value.__enter__.return_value
+        smtp.send_message.return_value = {}
         with patch.dict(os.environ, ENV), patch("parking_notify.smtplib.SMTP_SSL", smtp_factory):
             for status in ("sent", "suppressed"):
                 _, trace = scheduled.run_entry(notifications=True)
@@ -413,6 +452,7 @@ class MobileEntryPointTests(unittest.TestCase):
     def test_notification_command_uses_only_the_mail_transport(self):
         smtp_factory = MagicMock()
         smtp = smtp_factory.return_value.__enter__.return_value
+        smtp.send_message.return_value = {}
         stdout = io.StringIO()
         with (patch.dict(os.environ, ENV), patch("parking_notify.smtplib.SMTP_SSL", smtp_factory),
               patch("parking_release.BookkerClient") as browser, contextlib.redirect_stdout(stdout)):
@@ -420,3 +460,26 @@ class MobileEntryPointTests(unittest.TestCase):
         browser.assert_not_called()
         self.assertIn(ORIGIN + "/", smtp.send_message.call_args.args[0].get_content())
         self.assertEqual(json.loads(stdout.getvalue())["outcome"], "sent")
+
+    def test_notification_command_reports_only_redacted_relay_failures(self):
+        secret = b"synthetic-relay-detail"
+        cases = (
+            ({}, {}, None, "unconfigured"),
+            (ENV, {}, smtplib.SMTPAuthenticationError(535, secret), "relay_authentication_failed"),
+            (ENV, {"recipient@example.test": (550, secret)}, None, "relay_rejected"),
+            (ENV, {}, ConnectionRefusedError(secret), "relay_connection_failed"),
+            (ENV, {}, smtplib.SMTPServerDisconnected(secret), "delivery_unverified"),
+        )
+        for environment, refused, error, outcome in cases:
+            with self.subTest(outcome=outcome):
+                smtp_factory = MagicMock()
+                smtp = smtp_factory.return_value.__enter__.return_value
+                smtp.send_message.return_value = refused
+                smtp.send_message.side_effect = error
+                stdout = io.StringIO()
+                with (patch.dict(os.environ, environment, clear=True),
+                      patch("parking_notify.smtplib.SMTP_SSL", smtp_factory),
+                      contextlib.redirect_stdout(stdout)):
+                    self.assertEqual(parking_release.main(["notification-test"]), 1)
+                self.assertEqual(json.loads(stdout.getvalue()),
+                                 {"event": "notification_test", "outcome": outcome})

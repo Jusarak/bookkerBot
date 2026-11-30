@@ -8,8 +8,8 @@ from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from bookker_common import MADRID
-from bookker_signin import autofill
+from bookker_common import MADRID, same_origin
+from bookker_signin import MICROSOFT, autofill
 from parking_api import API_ORIGIN, BOOKINGS_PATH, FETCH_JSON, FORWARDED, HeaderCapture
 
 WIDTH, HEIGHT = 420, 690
@@ -62,7 +62,7 @@ class SignInIncomplete(Exception):
 
 
 class SignInRequired(SignInIncomplete):
-    """The browser reached a sign-in screen or left the Bookker origin."""
+    """The browser reached Entra sign-in or Bookker rejected authentication."""
 
 
 async def launch_browser(stack):
@@ -148,12 +148,16 @@ async def validate_session(base_url, state):
         page = await context.new_page()
         await page.goto(base_url, wait_until="domcontentloaded", timeout=15_000)
         for _ in range(PROBE_ATTEMPTS):
+            if same_origin(page.url, MICROSOFT):
+                raise SignInRequired
             if capture.headers:
                 break
             await page.wait_for_timeout(PROBE_INTERVAL_MS)
         if not capture.headers:
-            # Signed out: the app never issued a call it could authenticate.
-            raise SignInRequired
+            if same_origin(page.url, MICROSOFT):
+                raise SignInRequired
+            # The app can fail to load or make a request even with a valid session.
+            raise SignInIncomplete
         today = datetime.now(ZoneInfo(MADRID)).date()
         answer = await page.evaluate(FETCH_JSON, {
             "origin": API_ORIGIN, "method": "GET", "timeout_ms": 10_000, "body": None,

@@ -1,11 +1,15 @@
 """Scheduled parking oneshot and systemd timer generator."""
 
 import argparse
-import fcntl
 import json
 import os
+import smtplib
+import socket
+import ssl
+import subprocess
 import threading
 import time
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -15,8 +19,12 @@ from parking_api import ApiSession, capturing, parking_on
 from parking_fanout import ReleaseWindow, direct_release
 from parking_notify import RenewalMail, alert_expiry, session_generation
 from parking_schedule import (
-    DEFAULT_FANOUT, EXAMPLE, MAX_FANOUT, PRODUCTION, Schedule, ZONE, render_timer,
+    DEFAULT_FANOUT, EXAMPLE, MAX_FANOUT, PRODUCTION, Schedule, ZONE, render_preflight_timer, render_timer,
 )
+from parking_session import RELEASE_RUNTIME, session_lock
+
+KEEPALIVE_TIMER = "bookker-keepalive.timer"
+KEEPALIVE_SERVICE = "bookker-keepalive.service"
 
 
 class WallClock:
@@ -34,7 +42,61 @@ def journal(record):
     print(json.dumps(record, ensure_ascii=False), flush=True)
 
 
-def run_release(schedule, clock, state, make_client, emit, *, dry_run, keep_duplicates=False):
+def notification_test():
+    try:
+        mailer = RenewalMail()
+        mail = mailer.message()
+    except Exception:
+        outcome = "unconfigured"
+    else:
+        try:
+            mailer.send(mail)
+        except smtplib.SMTPAuthenticationError:
+            outcome = "relay_authentication_failed"
+        except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError):
+            outcome = "relay_rejected"
+        except (smtplib.SMTPConnectError, ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError):
+            outcome = "relay_connection_failed"
+        except Exception:
+            outcome = "delivery_unverified"
+        else:
+            outcome = "sent"
+    journal({"event": "notification_test", "outcome": outcome})
+    return int(outcome != "sent")
+
+
+def release_guard(phase):
+    """Suspend keepalive in the service account's user manager and restore its activity."""
+    runtime = f"/run/user/{os.getuid()}"
+    environment = {**os.environ, "XDG_RUNTIME_DIR": runtime,
+                   "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus"}
+    restore = RELEASE_RUNTIME / "restore-keepalive"
+
+    def control(*arguments, timeout):
+        return subprocess.run(
+            ["/usr/bin/systemctl", "--user", *arguments], env=environment,
+            stdout=subprocess.PIPE, text=True, timeout=timeout, check=True,
+        ).stdout.strip()
+
+    operation = "inspect_timer" if phase == "pause" else "restore_timer"
+    try:
+        if phase == "pause":
+            activity = control("show", "-p", "ActiveState", "--value", KEEPALIVE_TIMER, timeout=1)
+            if activity in {"active", "activating", "reloading"}:
+                restore.touch()
+            operation = "stop_keepalive"
+            control("stop", KEEPALIVE_TIMER, KEEPALIVE_SERVICE, timeout=4)
+        elif restore.exists():
+            control("start", KEEPALIVE_TIMER, timeout=3)
+    except (OSError, subprocess.SubprocessError) as error:
+        journal({"event": "release_guard", "operation": operation, "outcome": "failed",
+                 "error": type(error).__name__})
+        return 1
+    journal({"event": "release_guard", "operation": operation, "outcome": "ok"})
+    return 0
+
+
+def run_release(schedule, clock, state, make_client, emit, *, dry_run, keep_duplicates=False, guard_keepalive=False):
     if not schedule.enabled:
         emit({"event": "exit", "outcome": "disabled", "reason": "Production release settings are incomplete."})
         return "disabled", {}
@@ -57,14 +119,16 @@ def run_release(schedule, clock, state, make_client, emit, *, dry_run, keep_dupl
     target = occurrence.target.isoformat()
     try:
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
-        lock_path = state / f"{target}.lock"
-        with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)) as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+        with ExitStack() as locks:
+            if not locks.enter_context(session_lock(state / f"{target}.lock", nonblocking=True)):
                 window.note("exit", outcome="competing", reason="A worker already owns this target date.")
                 return "competing", {}
             session = state / "session.json"
+            if guard_keepalive:
+                for lock_path in (state / "keepalive.lock", session.with_suffix(".lock")):
+                    if not locks.enter_context(session_lock(lock_path, nonblocking=True)):
+                        window.note("exit", outcome="error", reason=f"Release guard could not take {lock_path.name}.")
+                        return "error", {}
             generation = session_generation(session)
             status, message, detail = direct_release(
                 schedule, occurrence, state, clock, lambda: make_client(session), record,
@@ -163,6 +227,8 @@ def main(argv=None):
     run.add_argument("--dry-run", action="store_true", help="Verify the final selection without submitting")
     run.add_argument("--keep-duplicates", action="store_true",
                      help="Leave every accepted reservation in place instead of keeping one")
+    run.add_argument("--guard-keepalive", action="store_true",
+                     help="Exclude keepalive and session writes while the production release is running")
     live = commands.add_parser("live-test", help="Run one operator-chosen release instant against real Bookker")
     live.add_argument("--at", type=madrid_moment, required=True, metavar="YYYY-MM-DDTHH:MM:SS",
                       help="The Madrid release instant to target. The parking date is seven days later.")
@@ -193,15 +259,21 @@ def main(argv=None):
     save.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"))
     timer = commands.add_parser("timer", help="Render a systemd calendar timer")
     timer.add_argument("--example", action="store_true", help="Render a sample timer for offline inspection")
+    timer.add_argument("--preflight", action="store_true", help="Render the user keepalive calendar")
+    guard = commands.add_parser("release-guard", help="Suspend or restore keepalive for the production system unit")
+    guard.add_argument("phase", choices=("pause", "resume"))
     commands.add_parser("notification-test", help="Send a test email without opening Bookker")
     args = parser.parse_args(argv)
 
     if args.command == "timer":
         try:
-            print(render_timer(EXAMPLE if args.example else PRODUCTION), end="")
+            render = render_preflight_timer if args.preflight else render_timer
+            print(render(EXAMPLE if args.example else PRODUCTION), end="")
         except ValueError as error:
             parser.error(str(error))
         return 0
+    if args.command == "release-guard":
+        return release_guard(args.phase)
     if args.command == "bookings":
         first = args.from_date or datetime.now(ZONE).date()
         show_bookings(args.state_dir / "session.json", first, args.to_date or first + timedelta(days=28))
@@ -214,14 +286,7 @@ def main(argv=None):
         client.save_session()
         return 0
     if args.command == "notification-test":
-        try:
-            mailer = RenewalMail()
-            mailer.send(mailer.message())
-        except Exception:
-            journal({"event": "notification_test", "outcome": "delivery_unverified"})
-            return 1
-        journal({"event": "notification_test", "outcome": "sent"})
-        return 0
+        return notification_test()
     if args.command == "live-test":
         schedule, occurrence = one_off(args, parser)
         if args.plan:
@@ -236,7 +301,8 @@ def main(argv=None):
         return exit_code(*run_release(schedule, WallClock(), args.state_dir, make_bookker_client, journal,
                                      dry_run=not args.confirm, keep_duplicates=args.keep_duplicates))
     return exit_code(*run_release(PRODUCTION, WallClock(), args.state_dir, make_bookker_client, journal,
-                                  dry_run=args.dry_run, keep_duplicates=args.keep_duplicates))
+                                  dry_run=args.dry_run, keep_duplicates=args.keep_duplicates,
+                                  guard_keepalive=args.guard_keepalive))
 
 
 if __name__ == "__main__":

@@ -81,10 +81,16 @@ class Renewal:
                 ):
                     raise SignInIncomplete
                 verified = await self.validate(self.base_url, candidate)
-                if asyncio.get_running_loop().time() >= limit.when():
-                    raise TimeoutError
-                with session_lock(self.session.with_suffix(".lock")):
-                    write_json(self.session, verified)
+                # The production worker can own this lock across the release.
+                # Keep the phone's deadline and cancellation responsive while it books.
+                while True:
+                    if asyncio.get_running_loop().time() >= limit.when():
+                        raise TimeoutError
+                    with session_lock(self.session.with_suffix(".lock"), nonblocking=True) as acquired:
+                        if acquired:
+                            write_json(self.session, verified)
+                            break
+                    await asyncio.sleep(0.25)
                 result = "verified"
         except SignInIncomplete:
             result = "sign_in_incomplete"

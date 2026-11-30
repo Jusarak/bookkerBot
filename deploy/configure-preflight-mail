@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Fill in the keepalive relay configuration without printing its contents."""
+
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from tempfile import NamedTemporaryFile
+
+
+REQUIRED = ("BOOKKER_SMTP_HOST", "BOOKKER_SMTP_FROM", "BOOKKER_SMTP_TO")
+LOGIN = ("BOOKKER_SMTP_USER", "BOOKKER_SMTP_PASSWORD")
+PORT = "BOOKKER_SMTP_PORT"
+RELAY_KEYS = REQUIRED + (PORT,) + LOGIN
+SPACE = " \t"
+NEWLINE = "\r\n"
+LINE_END = re.compile(r"[\r\n]")
+ASSIGNMENT = re.compile(r"([^=]+)=")
+PRE_VALUE = re.compile(r"[ \t]*")
+UNQUOTED = re.compile(r"(?:\\[\s\S]|[^\\\r\n])*")
+DOUBLE_QUOTED = re.compile(r'"((?:\\[\s\S]|[^"\\])*)"')
+SINGLE_QUOTED = re.compile(r"'([^']*)'")
+ESCAPE = re.compile(r"\\([\s\S])")
+PLAIN_TRAILING_SPACE = re.compile(r"(?:\\[\s\S]|[^\\])*?(?=[ \t]*\Z)")
+
+
+def relay_settings(content):
+    """Read relay assignments with systemd EnvironmentFile quoting."""
+    settings = {}
+    offset = 0
+    while offset < len(content):
+        start = offset
+        line_end = LINE_END.search(content, start)
+        end = line_end.start() if line_end else len(content)
+        line = content[start:end]
+        offset = end + 1
+        assignment = ASSIGNMENT.match(line)
+        if not assignment or line.lstrip(SPACE).startswith(("#", ";")):
+            continue
+        key = assignment[1].strip(SPACE)
+        cursor = start + assignment.end()
+        parts = []
+        while True:
+            cursor = PRE_VALUE.match(content, cursor).end()
+            quote = content[cursor:cursor + 1]
+            if quote in ("'", '"'):
+                matcher = SINGLE_QUOTED if quote == "'" else DOUBLE_QUOTED
+                quoted = matcher.match(content, cursor)
+                if not quoted:
+                    raise ValueError("Unclosed quotation")
+                value = quoted[1]
+                if quote == '"':
+                    value = ESCAPE.sub(
+                        lambda m: "" if m[1] == "\n" else m[1] if m[1] in '"\\`$' else m[0],
+                        value,
+                    )
+                parts.append(value)
+                cursor = quoted.end()
+                continue
+            plain = UNQUOTED.match(content, cursor)
+            cursor = plain.end()
+            if cursor < len(content) and content[cursor] not in NEWLINE:
+                raise ValueError("Incomplete escape")
+            value = PLAIN_TRAILING_SPACE.match(plain[0])[0]
+            parts.append(ESCAPE.sub(lambda m: "" if m[1] in NEWLINE else m[1], value))
+            offset = cursor + 1
+            break
+        if key in RELAY_KEYS:
+            settings[key] = "".join(parts)
+    return settings
+
+
+def read_environment(stream):
+    content = stream.read().decode("utf-8")
+    if any(char in content for char in ("\0", "\ufeff")):
+        raise ValueError("Invalid environment file encoding")
+    return content
+
+
+def ready(settings):
+    port = settings.get(PORT)
+    if port and not 1 <= int(port) <= 65535:
+        raise ValueError("Invalid SMTP port")
+    return all(settings.get(key) for key in REQUIRED) and (
+        bool(settings.get(LOGIN[0])) == bool(settings.get(LOGIN[1]))
+    )
+
+
+def replace_environment(phone, content, original, directory_fd):
+    with NamedTemporaryFile(dir=phone.parent, delete=False) as temp:
+        temporary = Path(temp.name)
+        try:
+            created = os.fstat(temp.fileno())
+            if (created.st_uid, created.st_gid) != (original.st_uid, original.st_gid):
+                os.fchown(temp.fileno(), original.st_uid, original.st_gid)
+            os.fchmod(temp.fileno(), 0o600)
+            temp.write(content.encode("utf-8"))
+            temp.flush()
+            os.fsync(temp.fileno())
+            current = phone.lstat()
+            if (current.st_dev, current.st_ino, current.st_ctime_ns) != (
+                original.st_dev, original.st_ino, original.st_ctime_ns,
+            ):
+                raise OSError("Phone environment changed during configuration")
+            os.replace(temporary, phone)
+            os.fsync(directory_fd)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def configure(phone, relay):
+    directory_fd = os.open(phone.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        fd = os.open(phone, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            original = os.fstat(stream.fileno())
+            if not stat.S_ISREG(original.st_mode):
+                raise OSError("Expected a regular phone environment file")
+            content = read_environment(stream)
+        settings = relay_settings(content)
+        if not ready(settings):
+            try:
+                with relay.open("rb") as stream:
+                    source = relay_settings(read_environment(stream))
+            except FileNotFoundError:
+                return False
+            additions = {key: source[key] for key in RELAY_KEYS if not settings.get(key) and source.get(key)}
+            if not ready(settings | additions):
+                return False
+            # Keep the existing file byte-for-byte, and quote copied values for
+            # systemd. The blank line ends any continuation at the old EOF.
+            content += "\n" if content.endswith("\n") else "\n\n"
+            for key, value in additions.items():
+                escaped = value.translate(str.maketrans({char: "\\" + char for char in '"\\`$'}))
+                content += f'{key}="{escaped}"\n'
+        elif stat.S_IMODE(original.st_mode) == 0o600:
+            return True
+        replace_environment(phone, content, original, directory_fd)
+        return True
+    finally:
+        os.close(directory_fd)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(1, "Invalid preflight mail helper arguments. Use --help.\n")
+
+
+def main():
+    parser = Parser(description=__doc__)
+    parser.add_argument("--phone-env", type=Path, default=Path.home() / ".config/bookker/phone.env")
+    parser.add_argument("--relay-file", type=Path, default=Path("/etc/bookker-parking.env"))
+    args = parser.parse_args()
+    try:
+        if configure(args.phone_env, args.relay_file):
+            return 0
+    except PermissionError:
+        print("Host access is needed to configure preflight mail.", file=sys.stderr)
+        return 3
+    except (OSError, ValueError):
+        print("Preflight mail configuration failed.", file=sys.stderr)
+        return 1
+    print("Preflight mail relay settings are missing.", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -11,11 +11,12 @@ the Bookings readback and the deletion of any duplicate.
 
 ## Phone sign-in and session keepalive
 
-The user timer visits Bookings every 30 minutes and saves any updated session
-data that Bookker issues. The browser closes after each check. A sign-in
-redirect pauses further visits until a new session is saved from the phone.
-The timer works independently of the parking schedule. Bookker and the
-organization's identity provider control when MFA is required.
+The user timer visits Bookings 12 and 1 elapsed hours before each scheduled
+release and on Sundays at noon in Madrid. It saves any updated session data
+that Bookker issues and closes the disposable browser after each check. A
+sign-in redirect pauses further visits until a new session is saved from the
+phone. Bookker and the organization's identity provider control when MFA is
+required.
 
 These units use the checkout at `~/workspace/code/bookkerBot` and the
 private state directory `/var/lib/bookker-parking`, owned by the account
@@ -34,9 +35,9 @@ login to reach the port in the tailnet policy.
 ```sh
 cd ~/workspace/code/bookkerBot
 mkdir -p ~/.config/systemd/user
-install -m 0644 deploy/user/bookker-* ~/.config/systemd/user/
+install -m 0644 deploy/user/bookker-phone.{service,socket} ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now bookker-phone.socket bookker-keepalive.timer
+systemctl --user enable --now bookker-phone.socket
 loginctl enable-linger "$USER"
 tailscale serve --bg --https=8765 "unix:/run/user/$(id -u)/bookker-renewal.sock"
 ```
@@ -45,7 +46,8 @@ If Tailscale requests administrator access, run that last command with
 `sudo`. With Tailscale connected on the phone, open the configured HTTPS
 URL, tap **Start sign-in**, complete Bookker login and MFA, and tap
 **Verify and save**. The page confirms when a fresh browser can open your
-Bookings. You can run a check immediately and inspect its outcome.
+Bookings. After [installing the keepalive service](#install-and-inspect-both-timers),
+you can run a check immediately and inspect its outcome.
 
 ```sh
 systemctl --user start bookker-keepalive.service
@@ -56,32 +58,62 @@ systemctl --user list-timers bookker-keepalive.timer
 `active` and `refreshed` mean the check reached Bookings.
 `awaiting_sign_in` and `sign_in_required` mean the phone needs to sign in, and
 `sign_in_required` also carries an `alert` result for the mail it sent.
-`check_failed` preserves the saved session and retries on the next timer.
+`check_failed` preserves the saved session and exits nonzero after three
+failed attempts. Transient browser, API and timeout failures wait 60 seconds
+between attempts. A successful phone renewal during a visit or wait wins.
+`release_in_progress` means the check yielded to the booking window.
 To stop the checks, run `systemctl --user disable --now bookker-keepalive.timer`.
 
 ### Never signing in at dawn
 
-Nothing has to happen at the release instant by hand. The release worker uses
-the saved session, and the keepalive timer visits Bookings every 30 minutes and
-stores whatever refreshed session data Bookker returns, so an actively used
-session normally stays valid on its own.
+Keepalive sends the renewal mail when it first sees a sign-in redirect. The
+mail names the next scheduled release when there is one. The Sunday visit can
+send a renewal link even in weeks with no releases. The alert is claimed once
+per installed session. A renewal makes the next expiry alertable again. The
+journal line carries both the check outcome and the `alert` result. The review
+observed a sliding ten-day Bookker cookie. Recovery via Entra after a long idle
+period is unverified.
 
-The part that used to be a trap was *when* you found out it had expired. The
-keepalive now sends the renewal mail the moment it first sees a sign-in
-redirect, naming the next scheduled release, so the alert arrives hours or days
-ahead of a 07:00 release instead of at 07:00. The alert is claimed once per
-installed session, so a session that stays expired does not mail you every 30
-minutes, and a renewal makes the next expiry alertable again. The journal line
-carries both the check outcome and the `alert` result.
-
-For the user timer to send mail, put the SMTP settings in
-`~/.config/bookker/phone.env` alongside the renewal URL, because that unit does
-not read the root-owned `/etc/bookker-parking.env`. Use
-`--no-alert` to detect expiry without mailing.
+Configure and test the user timer's mail as `marcos` from the Bookker checkout.
+The helper reuses a complete relay configuration in `~/.config/bookker/phone.env`
+or fills its missing SMTP settings from `/etc/bookker-parking.env`. It keeps
+other entries and file ownership, writes with mode `0600`, and can be run again
+safely. The existing renewal URL stays in the phone environment.
 
 ```sh
-systemctl --user start bookker-keepalive.service
-journalctl --user -u bookker-keepalive.service -n 5 --no-pager -o cat
+cd ~/workspace/code/bookkerBot
+deploy/configure-preflight-mail
+```
+
+Exit `0` means the relay settings are ready, `2` means settings are missing,
+`3` means access is needed, and `1` means a setup error. If the relay source is
+private to root, have the host administrator provide only the SMTP assignments
+in a private, mode-`0600` file owned by `marcos`, then use
+`deploy/configure-preflight-mail --relay-file /path/to/private-relay.env`.
+Remove the export after the merge. Keep file contents out of shell tracing,
+logs and rollout evidence.
+
+The controller runs one test in the user manager after the helper succeeds.
+It uses the same environment file and account as keepalive.
+
+```sh
+systemd-run --user --unit=bookker-preflight-notification-test --wait --pipe --collect \
+  -p "EnvironmentFile=$HOME/.config/bookker/phone.env" -p RuntimeMaxSec=60s \
+  "$PWD/.venv/bin/python" -B "$PWD/parking_release.py" notification-test
+```
+
+Record only the outcome. `sent` means the SMTP relay accepted the message.
+Confirm inbox receipt separately. A configuration, authentication, connection
+or rejection outcome identifies the blocker. `delivery_unverified` leaves
+relay acceptance open. The host probe found the required SMTP host, sender
+and recipient missing from the keepalive environment. The registered relay
+source was empty, with no known alternate source. The controller collection
+still needs to record acceptance or the actual blocker.
+
+Use `--no-alert` with `parking_session.py` to detect expiry without mailing.
+
+```sh
+.venv/bin/python -B parking_session.py --no-alert
 ```
 
 Ways to make the sign-in itself rarer or shorter, in the order worth trying:
@@ -239,9 +271,7 @@ four choices before installation.
   empty tuple to stay on one floor. A floor may not list itself.
 
 The checked-in policy books **Tuesdays and Thursdays** with a `07:00:00` Madrid
-release. Change `parking_weekdays` for other days and regenerate the timer.
-Installing and enabling the timer is still a separate, operator-run step: until
-you do, nothing fires on its own.
+release. Change `parking_weekdays` for other days and regenerate both timers.
 
 The worker takes the target date from the intended Madrid release date plus seven calendar days,
 including when the timer wakes on the previous day. Bookker's own
@@ -256,7 +286,9 @@ anything.
 
 ```sh
 sudo -u marcos .venv/bin/python -B parking_release.py run --dry-run
-``` The window for starting and dispatching a submission
+```
+
+The window for starting and dispatching a submission
 closes 60 elapsed seconds after release. A stale wake exits before starting
 Playwright. The timer uses a 1 µs accuracy setting, zero randomized delay and
 no persistence. The worker also checks the wall clock before each dispatch.
@@ -406,17 +438,8 @@ sudo ./scripts/25-serve-app.sh 8765 bookker-renewal
 tailscale serve status
 ```
 
-From the Bookker checkout, use an operator-triggered transient unit to send a
-real test to Gmail. Check the notification result and Gmail inbox or spam.
-
-```sh
-sudo systemd-run --unit=bookker-notification-test --wait --pipe --collect \
-  -p User=marcos -p EnvironmentFile=/etc/bookker-parking.env \
-  -p RuntimeMaxSec=60s \
-  /home/marcos/workspace/code/bookkerBot/.venv/bin/python -B \
-  /home/marcos/workspace/code/bookkerBot/parking_release.py notification-test
-journalctl -u bookker-notification-test.service -u bookker-renewal.service -n 40 --no-pager -o cat
-```
+Use the [user-manager notification test](#never-signing-in-at-dawn) to verify
+the relay with the keepalive environment. Check the inbox or spam separately.
 
 ### Android smoke test
 
@@ -468,35 +491,118 @@ validation and file installation. The built-in viewer uses in-memory browser
 frames and page input. It has no exposed debugging port, operating-system
 desktop or persistent browser profile.
 
-## Install and inspect the booking timer
+## Install and inspect both timers
 
-After editing `PRODUCTION`, generate the timer from that checkout again on each
-schedule change. Review the timer and check every printed `OnCalendar` line.
-With the units installed, `systemd-analyze verify` checks the actual paths and
-dependencies on the host.
+Run these commands from the deployed checkout as `marcos`, outside the release
+window. Save the previous checkout revision and installed units before
+replacing them. On every edit to `PRODUCTION`, regenerate both calendars from
+that same checkout. The checked-in user timer is generated from the current
+policy. If releases are disabled, stop the booking timer for that policy and
+leave Sunday maintenance scheduled. The booking generator requires an enabled
+policy.
 
 ```sh
 release_units=$(mktemp -d)
 .venv/bin/python -B parking_release.py timer > "$release_units/bookker-parking.timer"
-cat "$release_units/bookker-parking.timer"
-sed -n 's/^OnCalendar=//p' "$release_units/bookker-parking.timer" |
-  while IFS= read -r calendar; do systemd-analyze calendar --iterations=3 "$calendar"; done
-sudo install -m 0644 deploy/bookker-parking.service /etc/systemd/system/bookker-parking.service
-sudo install -m 0644 "$release_units/bookker-parking.timer" /etc/systemd/system/bookker-parking.timer
-rm "$release_units/bookker-parking.timer"
-rmdir "$release_units"
-sudo systemd-analyze verify /etc/systemd/system/bookker-parking.{service,timer}
-sudo systemctl daemon-reload
-sudo systemctl enable --now bookker-parking.timer
-sudo systemctl restart bookker-parking.timer
-systemctl list-timers --all bookker-parking.timer
+.venv/bin/python -B parking_release.py timer --preflight > "$release_units/bookker-keepalive.timer"
+sed -n 's/^OnCalendar=//p' "$release_units/"*.timer |
+  while IFS= read -r calendar; do TZ=Europe/Madrid systemd-analyze calendar --iterations=3 "$calendar"; done
 ```
 
-Inspect the last result and check for idle workers after the run.
+Install the guarded booking service and the retry-capable keepalive service
+before switching the keepalive calendar. The keepalive timeout is six minutes.
+Three 45-second visits and two 60-second waits total 255 seconds, leaving
+105 seconds for startup, mail and teardown.
 
 ```sh
+backup=$(mktemp -d "$HOME/.config/bookker/preflight-unit-backup.XXXXXX")
+install -d -m 0700 "$backup/system" "$backup/user" "$HOME/.config/systemd/user"
+for unit in bookker-parking.service bookker-parking.timer; do
+  if [ -f "/etc/systemd/system/$unit" ]; then
+    install -m 0644 "/etc/systemd/system/$unit" "$backup/system/$unit"
+  fi
+done
+for unit in bookker-keepalive.service bookker-keepalive.timer; do
+  if [ -f "$HOME/.config/systemd/user/$unit" ]; then
+    install -m 0644 "$HOME/.config/systemd/user/$unit" "$backup/user/$unit"
+  fi
+done
+sudo install -m 0644 deploy/bookker-parking.service /etc/systemd/system/bookker-parking.service
+sudo install -m 0644 "$release_units/bookker-parking.timer" /etc/systemd/system/bookker-parking.timer
+install -m 0644 deploy/user/bookker-keepalive.service "$HOME/.config/systemd/user/"
+sudo systemd-analyze verify /etc/systemd/system/bookker-parking.{service,timer}
+systemd-analyze --user verify "$HOME/.config/systemd/user/bookker-keepalive.service"
+sudo systemctl daemon-reload
+systemctl --user daemon-reload
+sudo systemctl try-restart bookker-parking.timer
+```
+
+The production system unit runs as `marcos`. Its start hook connects to
+`/run/user/$(id -u)/bus`, remembers whether the user timer was active, then
+stops the timer and any running keepalive service. The user unit gives
+termination two seconds before the manager kills the control group. The
+runtime directory fences out new visits through release cleanup. The worker
+holds the keepalive lock and the session-write lock while it warms up and
+books. Phone renewal can install a verified session once the write lock is
+free, within its existing deadline. If a surviving process holds either lock,
+the worker reports a guard error and exits before opening its browser. The
+stop hook restores prior timer activity on success or failure. These hooks
+preserve timer enablement.
+
+Verify the user bus from a transient system service running as `marcos`.
+
+```sh
+marcos_runtime="/run/user/$(id -u marcos)"
+sudo systemd-run --wait --pipe --collect -p User=marcos -p Group=marcos -p NoNewPrivileges=yes \
+  /usr/bin/env "XDG_RUNTIME_DIR=$marcos_runtime" "DBUS_SESSION_BUS_ADDRESS=unix:path=$marcos_runtime/bus" \
+  /usr/bin/systemctl --user show -p LoadState -p ActiveState bookker-keepalive.{service,timer}
+```
+
+After [the notification test](#never-signing-in-at-dawn) records relay
+acceptance, install the slower calendar. The retry service, matching timeout
+and release guard must already be in place. `try-restart` reapplies each timer
+only if active. For a first installation, explicitly enable and start the user
+timer with `systemctl --user enable --now bookker-keepalive.timer` after
+these gates. The production booking timer's enablement is an operator setting.
+
+```sh
+install -m 0644 "$release_units/bookker-keepalive.timer" "$HOME/.config/systemd/user/"
+systemd-analyze --user verify "$HOME/.config/systemd/user"/bookker-keepalive.{service,timer}
+systemctl --user daemon-reload
+systemctl --user try-restart bookker-keepalive.timer
+rm "$release_units/"bookker-{parking,keepalive}.timer
+rmdir "$release_units"
+```
+
+The generated timer has five starts in a normal week. systemd 257.13 reported
+these next fires from midnight Monday 2026-11-30 in Madrid:
+
+| Madrid | UTC |
+| --- | --- |
+| Mon 2026-11-30 19:00 CET | 18:00 |
+| Tue 2026-12-01 06:00 CET | 05:00 |
+| Wed 2026-12-02 19:00 CET | 18:00 |
+| Thu 2026-12-03 06:00 CET | 05:00 |
+| Sun 2026-12-06 12:00 CET | 11:00 |
+
+The generator subtracts each offset from the UTC release instant and handles
+Madrid's last-Sunday spring and autumn transitions. A skipped release time has
+no preflights. The timer shares one oneshot across all calendar entries, so
+coincident checks produce one visit. It skips timer downtime. A wake delayed
+by system suspend can run after resume. Keepalive skips a visit if it could
+overlap the warm-up or if the production service still owns the release.
+Regenerate both schedules and recheck transition dates if Madrid's DST rules
+change.
+
+Inspect the next fires, release hook outcomes and last check.
+
+```sh
+systemctl list-timers --all bookker-parking.timer
+systemctl --user list-timers --all bookker-keepalive.timer
 systemctl show bookker-parking.service -p ActiveState -p Result -p ExecMainStatus -p MainPID
+systemctl --user show bookker-keepalive.service -p ActiveState -p Result -p TimeoutStartUSec
 journalctl -u bookker-parking.service -n 40 --no-pager -o cat
+journalctl --user -u bookker-keepalive.service -n 20 --no-pager -o cat
 pgrep -af '[p]arking_release.py run'
 ```
 
@@ -634,6 +740,28 @@ Saturday. If Bookker shows a different shift layout, the attempts exit as
 
 ## Disable and roll back
 
+To roll back preflights, use the saved unit directory and the prior deployed
+checkout revision. Do this outside the release window. The commands below
+apply when both timers and services existed before the change. Set `backup`
+to the directory created during installation.
+
+```sh
+systemctl --user stop bookker-keepalive.service
+sudo install -m 0644 "$backup/system"/bookker-parking.{service,timer} /etc/systemd/system/
+install -m 0644 "$backup/user"/bookker-keepalive.{service,timer} "$HOME/.config/systemd/user/"
+sudo systemctl daemon-reload
+systemctl --user daemon-reload
+sudo systemctl try-restart bookker-parking.timer
+systemctl --user try-restart bookker-keepalive.timer
+```
+
+For a first installation, remove the newly added files in place of restoring
+a backup. If you enabled the new user timer, stop and disable it first with
+`systemctl --user disable --now bookker-keepalive.timer`. Keep the phone's mail
+settings available for the restored service.
+
+To decommission scheduled parking, use these commands.
+
 ```sh
 sudo systemctl disable --now bookker-parking.timer
 sudo systemctl stop bookker-parking.service
@@ -664,6 +792,7 @@ intents and pick up the existing session. Use `parking_release.py bookings` and
 
 ```sh
 make offline-tests offline-release-trace
+python3 -B parking_release.py timer --preflight
 python3 -B parking_release.py timer --example
 python3 -B parking_release.py live-test --plan --at 2026-12-05T07:00:00 \
   --building NEWTON --floor 'Parking Superficie C' \
@@ -675,6 +804,26 @@ systemd-analyze calendar --base-time='2026-11-22 22:00:00 UTC' \
 The example policy schedules Monday and Thursday at 00:00:30 Madrid. The
 calendar's next wake in that example is Sunday 2026-11-22 at 23:59:30 CET
 (22:59:30 UTC), for Monday's release and a target of 2026-11-30.
+
+The preflight fixtures ask systemd for elapsed times across both transitions,
+including spring's skipped release and autumn's repeated hour. They also
+exercise calendar regeneration, the previous-week anchor, coincident checks
+and Sunday maintenance with releases disabled. An offline sweep at 15-minute
+release intervals matched all 384 cases across the 2026 and 2027 transitions.
+The release guard fixture
+executes the production hooks with a fake user manager and interrupts a
+disposable keepalive process during a visit and during backoff. It confirms
+the release can warm up within five seconds, rejects competing check and
+session-write lock acquisitions, and restores timer activity after both
+worker outcomes. The retry fixture advances a fake clock through two
+60-second waits and checks renewal, interruption and redacted exhaustion.
+The role sandbox blocked the user bus and offline unit verification. The host
+verifier accepted the candidate production service and the candidate user
+service and timer. The host user manager responded to the status probe. A
+transient system-service probe as `marcos` requires administrator
+authentication, so live hook verification remains open. The existing
+production booking timer is enabled and active, and the candidate units have
+yet to be installed.
 
 `test_parking_api` covers the direct path offline with a synthetic Bookker: the
 whole-day window reproduces the exact millisecond pair Bookker's own web app

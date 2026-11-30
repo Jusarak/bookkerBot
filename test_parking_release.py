@@ -3,13 +3,17 @@
 import contextlib
 import io
 import os
+import re
 import shutil
 import subprocess
 import unittest
-from datetime import date, datetime, time, timedelta
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
 
 import parking_release
-from parking_schedule import EXAMPLE, MAX_FANOUT, Schedule, ZONE
+from parking_schedule import EXAMPLE, MAX_FANOUT, PREFLIGHT_OFFSETS, PRODUCTION, Schedule, ZONE
 
 
 class FixtureClock:
@@ -92,3 +96,65 @@ class ScheduleTests(unittest.TestCase):
                                 check=True, capture_output=True, text=True, env={**os.environ, "TZ": "UTC"})
         self.assertIn("Sun 2026-11-22 22:59:30 UTC", result.stdout)
         self.assertIn("AccuracySec=1us\nRandomizedDelaySec=0\nPersistent=false", timer)
+
+
+@unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze is unavailable")
+class PreflightTimerTests(unittest.TestCase):
+    def timer(self, policy):
+        stdout = io.StringIO()
+        with patch.object(parking_release, "PRODUCTION", policy), contextlib.redirect_stdout(stdout):
+            self.assertEqual(parking_release.main(["timer", "--preflight"]), 0)
+        return stdout.getvalue()
+
+    def next_fires(self, timer, start, end):
+        calendars = [line.partition("=")[2] for line in timer.splitlines() if line.startswith("OnCalendar=")]
+        result = subprocess.run(
+            ["systemd-analyze", "calendar", f"--base-time={start:%Y-%m-%d %H:%M:%S} UTC", "--iterations=4",
+             *calendars],
+            check=True, capture_output=True, text=True, env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
+        )
+        stamps = re.findall(r"(?:Next elapse:|Iteration #\d+:)\s+\w{3} ([-:\d ]+) UTC", result.stdout)
+        self.assertTrue(stamps, result.stdout)
+        fires = {datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc) for stamp in stamps}
+        return sorted(fire for fire in fires if fire < end)
+
+    def test_installed_timer_has_five_current_madrid_starts(self):
+        timer = self.timer(PRODUCTION)
+        deployed = Path(__file__).with_name("deploy") / "user" / "bookker-keepalive.timer"
+        self.assertEqual(timer, deployed.read_text())
+        self.assertIn("Persistent=false\nDeferReactivation=yes\n", timer)
+        start = datetime(2026, 11, 30, tzinfo=timezone.utc)
+        fires = self.next_fires(timer, start, start + timedelta(days=7))
+        self.assertEqual([fire.astimezone(ZONE).strftime("%a %H:%M") for fire in fires],
+                         ["Mon 19:00", "Tue 06:00", "Wed 19:00", "Thu 06:00", "Sun 12:00"])
+
+    def test_changed_monday_policy_uses_previous_week_and_coalesces_maintenance(self):
+        policy = replace(PRODUCTION, release_time=time(0), parking_weekdays=(0,))
+        timer = self.timer(policy)
+        occurrence = policy.occurrence(date(2026, 12, 7))
+        first, second = sorted(occurrence.release - offset for offset in PREFLIGHT_OFFSETS)
+        self.assertEqual(timer.count("OnCalendar="), 2)
+        fires = self.next_fires(timer, first - timedelta(hours=2), occurrence.release)
+        self.assertEqual(fires, [first, second])
+        self.assertEqual([fire.astimezone(ZONE).strftime("%a %H:%M") for fire in fires],
+                         ["Sun 12:00", "Sun 23:00"])
+
+    def test_dst_transition_fires_use_elapsed_time_and_skip_nonexistent_releases(self):
+        for day in (date(2026, 3, 29), date(2026, 10, 25), date(2027, 3, 28), date(2027, 10, 31)):
+            for release_time in (time(2, 15), time(3, 30), time(7)):
+                with self.subTest(day=day, release_time=release_time):
+                    policy = replace(PRODUCTION, release_time=release_time, parking_weekdays=(6,))
+                    start = datetime.combine(day - timedelta(days=1), time(9), timezone.utc)
+                    end = start + timedelta(days=2)
+                    maintenance = datetime.combine(day, time(12), ZONE).astimezone(timezone.utc)
+                    expected = {maintenance}
+                    occurrence = policy.occurrence(day)
+                    if occurrence:
+                        expected.update(occurrence.release - offset for offset in PREFLIGHT_OFFSETS)
+                    self.assertEqual(self.next_fires(self.timer(policy), start, end), sorted(expected))
+
+    def test_disabled_release_still_fires_at_madrid_noon(self):
+        policy = replace(PRODUCTION, building=None)
+        start = datetime(2026, 3, 27, tzinfo=timezone.utc)
+        self.assertEqual(self.next_fires(self.timer(policy), start, start + timedelta(days=8)),
+                         [datetime(2026, 3, 29, 10, tzinfo=timezone.utc)])

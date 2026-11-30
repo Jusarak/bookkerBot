@@ -6,13 +6,18 @@ import fcntl
 import json
 import os
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from bookker_common import write_json
 from parking_notify import RenewalMail, alert_expiry, session_generation
 from parking_schedule import PRODUCTION
 from parking_viewer import SignInRequired, validate_session
+
+VISIT_TIMEOUT = 45
+RETRY_DELAY = 60
+MAX_ATTEMPTS = 3
+RELEASE_RUNTIME = Path("/run/bookker-release")
 
 
 @contextmanager
@@ -39,6 +44,17 @@ async def keep_active(state_dir, base_url, *, notify=None):
         return await refresh_session(session, base_url, notify=notify)
 
 
+def release_has_priority(*, starting_visit=False):
+    if RELEASE_RUNTIME.is_dir():
+        return True
+    if not PRODUCTION.enabled:
+        return False
+    now = datetime.now(timezone.utc)
+    return bool(PRODUCTION.active(now) or (
+        starting_visit and PRODUCTION.active(now + timedelta(seconds=VISIT_TIMEOUT))
+    ))
+
+
 async def refresh_session(session, base_url, *, notify=None):
     generation = session_generation(session)
     expired = session.parent / "keepalive-sign-in.json"
@@ -51,28 +67,51 @@ async def refresh_session(session, base_url, *, notify=None):
     except (FileNotFoundError, ValueError):
         pass
 
-    original = json.loads(session.read_bytes())
+    if generation == "missing":
+        return "awaiting_sign_in"
     try:
-        async with asyncio.timeout(45):
-            refreshed = await validate_session(base_url, original)
-    except SignInRequired:
-        refreshed = None
+        original = json.loads(session.read_bytes())
+    except FileNotFoundError:
+        return "session_replaced"
+    for attempt in range(MAX_ATTEMPTS):
+        if session_generation(session) != generation:
+            return "session_replaced"
+        if release_has_priority(starting_visit=True):
+            return "release_in_progress"
+        try:
+            async with asyncio.timeout(VISIT_TIMEOUT):
+                refreshed = await validate_session(base_url, original)
+        except SignInRequired:
+            refreshed = None
+        except Exception:
+            # Keep the check lock during backoff, leaving the write lock free
+            # for a phone renewal. Never log the exception or its browser URLs.
+            if session_generation(session) != generation:
+                return "session_replaced"
+            if release_has_priority():
+                return "release_in_progress"
+            if attempt == MAX_ATTEMPTS - 1:
+                return "check_failed"
+            await asyncio.sleep(RETRY_DELAY)
+            continue
+        break
 
     # A phone sign-in can complete while the browser is visiting Bookings.
     with session_lock(session.with_suffix(".lock")):
         if session_generation(session) != generation:
             return "session_replaced"
+        if release_has_priority():
+            return "release_in_progress"
         if refreshed is None:
-            # Wait for a new sign-in before contacting Bookker again. Alert now, hours
-            # before any release, so the phone renewal never has to happen at dawn.
             write_json(expired, {"generation": generation})
-            if notify:
-                notify(generation)
-            return "sign_in_required"
-        if refreshed != original:
+        elif refreshed != original:
             write_json(session, refreshed)
             return "refreshed"
-        return "active"
+        else:
+            return "active"
+    if notify:
+        notify(generation)
+    return "sign_in_required"
 
 
 def main(argv=None):
