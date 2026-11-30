@@ -212,6 +212,146 @@ not do the job. If Bookker ever changes its API, `parking_release.py bookings`
 and `cancel` still work against whatever answers, and the removed path is in the
 git history up to `02b69e2`.
 
+## Today's parking display
+
+The display runs separately from the release worker. Its persistent timer runs
+at 00:05 Europe/Madrid every day, including weekends, and runs on startup if it
+missed a scheduled refresh. The refresh uses the existing saved session and
+reads today's Bookings for NEWTON / Parking Torres Quevedo and NEWTON / Parking
+Superficie C, including `PENDING` reservations.
+
+The retained answer in the finalized receipt for today's parking date takes
+priority when Bookker still lists its booking ID. The current row supplies the
+lot and exact space code, including after a move. Released duplicates are
+excluded. If several other active reservations remain, the earliest start
+wins, with booking ID breaking ties. For changes after the morning refresh,
+start the refresh service manually. The page checks the Madrid date on every
+request and shows the age of same-day data if the refresh fails. An empty day
+requires a readable Bookings list.
+
+### Install and publish
+
+Use the existing checkout, Python environment, Chromium and saved Bookker
+session. The host inventory lists dashboards on 8501–8503. Port 8504 was
+free during preparation. On the Debian host, recheck the TCP listeners and
+Tailscale Serve configuration before installing. Both checks should have no
+entry for 8504.
+
+```sh
+ss -ltnH 'sport = :8504'
+sudo tailscale serve status
+```
+
+Install the two official plans and their bay manifests from the private job
+package. The Git-ignored worktree copy at
+`.cache/parking-display-evidence/verified-maps/` has the same inputs.
+
+```sh
+parking_map_source=/home/marcos/workspace/code/agent-jobs/bookker-daily-parking-display/verified-maps
+sudo install -d -o marcos -g marcos -m 0700 /var/lib/bookker-parking-display{,/maps}
+sudo install -o marcos -g marcos -m 0600 \
+  "$parking_map_source"/torres-quevedo.{png,json} \
+  "$parking_map_source"/superficie-c.{png,json} \
+  /var/lib/bookker-parking-display/maps/
+```
+
+```sh
+cd /home/marcos/workspace/code/bookkerBot
+sudo install -m 0644 deploy/bookker-parking-display.service \
+  deploy/bookker-parking-display-refresh.{service,timer} /etc/systemd/system/
+sudo systemd-analyze verify /etc/systemd/system/bookker-parking-display.service \
+  /etc/systemd/system/bookker-parking-display-refresh.{service,timer}
+sudo systemctl daemon-reload
+sudo systemctl enable --now bookker-parking-display.service bookker-parking-display-refresh.timer
+sudo systemctl start bookker-parking-display-refresh.service
+systemctl list-timers --all bookker-parking-display-refresh.timer
+journalctl -u bookker-parking-display-refresh.service -n 10 --no-pager -o cat
+ss -ltnH 'sport = :8504'
+curl --fail --silent --show-error -o /dev/null http://127.0.0.1:8504/
+```
+
+Confirm the only listener is `127.0.0.1:8504` before publishing. Open the HTTPS
+URL printed by the helper on the phone with Tailscale connected. Tailnet
+access policy controls who can reach the display. The HTTP service serves the
+rendered snapshot and its single selected map from
+`/var/lib/bookker-parking-display/`. The saved session and worker receipts stay
+in the private worker state directory.
+
+```sh
+cd /home/marcos/workspace/code/debian-server-hk
+sudo ./scripts/25-serve-app.sh 8504 bookker-parking-display
+```
+
+Run a manual refresh after a booking change, cancellation, map update or
+session renewal. Inspect the refresh result in the journal.
+
+```sh
+sudo systemctl start bookker-parking-display-refresh.service
+journalctl -u bookker-parking-display-refresh.service -n 10 --no-pager -o cat
+```
+
+### Verify the Bookker plans and markers
+
+The authenticated Bookker floor access response (`parking_api.ACCESS_PATH`)
+identified both NEWTON lots and their official PNGs. The matching
+`parking_api.FLOOR_RESOURCES` inventory provided the resource IDs, exact space
+codes and `mapCoordinates` rectangles in native pixels measured from the top
+left. The supplied manifests cover 94 active Torres Quevedo bays on the
+3000 × 4000 plan and 28 active Superficie C bays on the 2500 × 3000 plan.
+Each manifest pins its PNG by SHA-256 and records each rectangle's center as
+a percentage of image width and height, keyed by floor and resource ID.
+Keep the PNGs and manifests together in the private job package.
+
+In Bookker **Bookings**, open an existing reservation for the lot and select
+**View map**. For the same booking and parking date, compare the exact code,
+plan orientation and highlighted bay with the display on the phone. For an
+identity check, `parking_release.py bookings` prints the booking ID and code.
+Locate that ID in the Bookings response and compare `resource.floor.id`,
+`resource.id` and `resource.name` with the manifest entry. Rotate the phone
+or try a second width and confirm that the marker stays centered on the bay.
+If the plan or bay cannot be verified, the page shows the exact space code
+and **Map unavailable**.
+
+### Display smoke and removal
+
+```sh
+make offline-api-tests
+python3 -B -m unittest -v test_parking_display
+systemd-analyze calendar --base-time='2026-12-04 18:00:00 UTC' --iterations=4 \
+  '*-*-* 00:05:00 Europe/Madrid'
+```
+
+The fixture runs the refresh entry point against a synthetic Bookker account
+and visits the production HTTP handler. It checks both marked bays, a Sunday
+with **No parking booking today** and zero image requests, and a failed read
+that retains the verification time and age of a same-day booking.
+
+The host's offline browser exercise used the supplied PNGs and verified
+`PK  TQ/01` and `PK  PKC/29` at 320, 390 and 768 pixels. Each marker was within
+one rendered pixel of the corresponding Bookker rectangle center. The empty
+snapshot issued zero image requests. The private evidence includes the script
+and phone screenshots in the job's `map-smoke/` directory, with a worktree copy
+at `.cache/parking-display-evidence/map-smoke/`. The host also verified the
+systemd units and checked that the timer includes Saturday and Sunday. The
+implementation smoke repeated the PNG and rectangle checks through the HTTP
+handler without a listening socket. The implementation sandbox blocked a
+local browser replay and `systemd-analyze verify`.
+
+```sh
+cd /home/marcos/workspace/code/debian-server-hk
+sudo ./scripts/25-serve-app.sh --off 8504
+sudo systemctl disable --now bookker-parking-display-refresh.timer bookker-parking-display.service
+sudo systemctl stop bookker-parking-display-refresh.service
+sudo rm /etc/systemd/system/bookker-parking-display.service \
+  /etc/systemd/system/bookker-parking-display-refresh.{service,timer}
+sudo systemctl daemon-reload
+sudo rm -f /var/lib/bookker-parking-display/{today.json,refresh.lock} \
+  /var/lib/bookker-parking-display/maps/{torres-quevedo,superficie-c}.{png,json}
+sudo rmdir /var/lib/bookker-parking-display/maps /var/lib/bookker-parking-display
+```
+
+Keep the verified map inputs private if you plan to reinstall the display.
+
 ## Schedule and settings
 
 Edit `PRODUCTION` in [`parking_schedule.py`](../parking_schedule.py). Set all
