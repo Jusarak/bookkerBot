@@ -1,10 +1,9 @@
 # bookker_bot.py  — Edge-first Playwright helper for Bookker
 from __future__ import annotations
-import os, re, json, time
-from dataclasses import dataclass
+import os
 from datetime import date
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from parking_booking import book_parking, superficie_request
 from parking_cancellation import cancel_parking
@@ -12,49 +11,24 @@ from parking_cancellation import cancel_parking
 if TYPE_CHECKING:
     from playwright.sync_api import Browser, BrowserContext, Page
 
-@dataclass
-class Spot:
-    id: str
-    name: Optional[str]
-    available: Optional[bool]
-    raw: Dict[str, Any]
-
-def _coerce_bool(v: Any) -> Optional[bool]:
-    if isinstance(v, bool): return v
-    if isinstance(v, (int, float)): return bool(v)
-    if isinstance(v, str): return v.strip().upper() in {"AVAILABLE","FREE","OPEN","TRUE","YES"}
-    return None
-
-def _coerce_spot(item: Dict[str, Any]) -> Spot:
-    sid = item.get("id") or item.get("uid") or item.get("spaceId") or item.get("resourceId") or ""
-    name = item.get("name") or item.get("code") or item.get("label")
-    avail = None
-    for k in ("available","isAvailable","isFree","free","status","state"):
-        if k in item:
-            avail = _coerce_bool(item[k]); break
-    return Spot(id=str(sid), name=name, available=avail, raw=item)
-
 class BookkerClient:
     """
     Edge-first client:
       - save_session(): headful login (incl. 2FA) → saves auth_state.json
       - open_with_session(): reuse saved session (no 2FA while valid)
-      - read_availability(): nudge UI, capture API JSON → list[Spot]
-      - book(): UI-based booking helper (dry-run unless confirm_click=True)
+      - book()/cancel(): UI helpers, preview unless confirm_click=True
     """
 
     def __init__(
         self,
         base_url: str = os.environ.get("BOOKKER_URL", "https://webapp.bookkercorp.com/"),
         auth_state_path: Path | str = "auth_state.json",
-        api_host_hint: Optional[str] = os.environ.get("BOOKKER_API_HOST_HINT", "execute-api.eu-west-1.amazonaws.com"),
         headless: bool = True,
         slow_mo_ms: int = 0,
         channel: Optional[str] = os.environ.get("PLAYWRIGHT_CHANNEL", "msedge"),
     ):
         self.base_url = base_url
         self.auth_state_path = Path(auth_state_path)
-        self.api_host_hint = api_host_hint
         self.headless = headless
         self.slow_mo_ms = slow_mo_ms
         self.channel = channel  # e.g., "msedge" | "chrome"
@@ -64,17 +38,6 @@ class BookkerClient:
         self.context: Optional[BrowserContext] = None
         self.page: Optional[Page] = None
 
-        # Heuristics to match useful API calls
-        self.url_matchers: List[re.Pattern] = [
-            re.compile(r"/availability", re.I),
-            re.compile(r"/spaces?", re.I),
-            re.compile(r"/resources?", re.I),
-            re.compile(r"/parking", re.I),
-            re.compile(r"/reservations?", re.I),
-        ]
-        self.host_hint = re.compile(re.escape(self.api_host_hint), re.I) if self.api_host_hint else None
-
-        self.json_paths = [["items"], ["data","items"], ["data","spaces"], ["spaces"], ["results"], []]
 
     # ---------- lifecycle ----------
 
@@ -158,8 +121,6 @@ class BookkerClient:
         self.page.goto(self.base_url, wait_until="domcontentloaded", **navigation_options)
         if wait_for_idle:
             self.page.wait_for_load_state("networkidle", timeout=15_000)
-
-    # ---------- availability capture ----------
 
     def _dig(self, obj: Any, path: List[str]) -> Any:
         cur = obj

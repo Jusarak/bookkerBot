@@ -9,28 +9,24 @@ from parking_booking import MADRID
 ZONE = ZoneInfo(MADRID)
 DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 WARMUP = timedelta(seconds=60)
-# Every concurrent attempt warms its own browser and session, so the wake moves
-# earlier as the fan-out grows. One attempt keeps the original 60-second warm-up.
-ATTEMPT_WARMUP = timedelta(seconds=12)
 LATE_START = timedelta(seconds=60)
-# Direct API requests all leave one warmed page, so only the browser fallback
-# needs a browser per attempt and the cap that comes with it.
+# Every request leaves one warmed page, so the fan-out costs no extra warm-up.
 MAX_FANOUT = 40
-MAX_BROWSER_FANOUT = 10
 DEFAULT_FANOUT = 40
 DEFAULT_BATCH = 7
 # Slot numbers to ask for first, in this order. The rest follow ascending.
 PREFERRED_SLOTS = (8, 9, 10, 11, 12)
+# Floors to fall back to, in order, when every slot on the floor above is taken.
+FALLBACK_FLOORS = ("Parking Torres Quevedo",)
 
 
 @dataclass(frozen=True)
 class Occurrence:
     release: datetime  # UTC, so elapsed time never depends on a DST fold
-    warmup: timedelta = WARMUP
 
     @property
     def wake(self):
-        return self.release - self.warmup
+        return self.release - WARMUP
 
     @property
     def close(self):
@@ -48,19 +44,18 @@ class Schedule:
     building: str | None
     floor: str | None
     fanout: int = DEFAULT_FANOUT  # total requests, one per parking slot
-    direct: bool = True  # post reservations to Bookker's API instead of driving the results list
     batch: int = DEFAULT_BATCH  # requests dispatched together; batches follow with no delay
     preferred_slots: tuple[int, ...] = PREFERRED_SLOTS  # tried first, then the rest ascending
+    fallback_floors: tuple[str, ...] = FALLBACK_FLOORS  # tried only once the floor above is full
+
+    @property
+    def floors(self):
+        """Every floor to try, best first."""
+        return (self.floor, *self.fallback_floors) if self.floor else ()
 
     @property
     def enabled(self):
         return bool(self.release_time is not None and self.parking_weekdays and self.building and self.floor)
-
-    @property
-    def warmup(self):
-        if self.direct:
-            return WARMUP  # one page resolves every identifier before release
-        return max(WARMUP, ATTEMPT_WARMUP * self.fanout)
 
     def __post_init__(self):
         if self.release_time and (self.release_time.tzinfo or self.release_time.microsecond):
@@ -69,13 +64,12 @@ class Schedule:
             raise ValueError("Use weekday numbers from 0 (Monday) through 6 (Sunday)")
         if self.fanout not in range(1, MAX_FANOUT + 1):
             raise ValueError(f"Use a concurrent request count from 1 through {MAX_FANOUT}")
-        if not self.direct and self.fanout > MAX_BROWSER_FANOUT:
-            raise ValueError(f"The browser fallback opens one browser per attempt; "
-                             f"use at most {MAX_BROWSER_FANOUT}")
         if self.batch not in range(1, MAX_FANOUT + 1):
             raise ValueError(f"Use a batch size from 1 through {MAX_FANOUT}")
         if len(set(self.preferred_slots)) != len(self.preferred_slots):
             raise ValueError("List each preferred slot number once")
+        if len(set(self.floors)) != len(self.floors):
+            raise ValueError("List each floor once, and not the primary floor as its own fallback")
 
     def occurrence(self, release_day):
         if self.release_time is None or release_day.weekday() not in self.parking_weekdays:
@@ -85,7 +79,7 @@ class Schedule:
         # A skipped wall time has no release. At a repeated wall time use fold 0.
         if release.astimezone(ZONE) != local:
             return None
-        return Occurrence(release, self.warmup)
+        return Occurrence(release)
 
     def active(self, now):
         local_day = now.astimezone(ZONE).date()
@@ -108,7 +102,7 @@ class Schedule:
         if self.release_time is None or not self.parking_weekdays:
             return []
         reference = datetime.combine(date(2000, 1, 3), self.release_time)
-        wake = reference - self.warmup
+        wake = reference - WARMUP
         day_delta = (wake.date() - reference.date()).days
         weekdays = sorted({(day + day_delta) % 7 for day in self.parking_weekdays})
         names = ",".join(DAY_NAMES[day] for day in weekdays)
@@ -135,9 +129,8 @@ PRODUCTION = Schedule(
 )
 
 # Fixture and timer inspection only. Worker execution always uses PRODUCTION.
-EXAMPLE = Schedule(time(0, 0, 30), (0, 3), "NEWTON", "Parking Torres Quevedo", fanout=1, direct=False)
-EXAMPLE_FANOUT = Schedule(time(0, 0, 30), (0, 3), "NEWTON", "Parking Torres Quevedo",
-                          fanout=MAX_BROWSER_FANOUT, direct=False)
+EXAMPLE = Schedule(time(0, 0, 30), (0, 3), "NEWTON", "Parking Torres Quevedo",
+                   fanout=1, fallback_floors=())
 
 
 def render_timer(schedule):

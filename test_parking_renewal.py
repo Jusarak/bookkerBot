@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import parking_renewal
 import parking_release
-import test_parking_release
+import test_parking_api
 
 IDENTITY = "operator@example.test"
 ORIGIN = "https://fixture.tailnet.ts.net:8765"
@@ -343,7 +343,7 @@ class MobileEntryPointTests(unittest.TestCase):
         fake.login_context.close.assert_awaited_once()
 
     def test_expiry_alert_then_phone_sign_in_and_next_scheduled_run(self):
-        scheduled = test_parking_release.ScheduledEntryPointTests()
+        scheduled = test_parking_api.DirectReleaseTests()
         scheduled.setUp()
         self.addCleanup(scheduled.doCleanups)
         self.state, self.session = scheduled.state, scheduled.session
@@ -363,10 +363,10 @@ class MobileEntryPointTests(unittest.TestCase):
             smtp.send_message.assert_called_once()
             mail = smtp.send_message.call_args.args[0]
             self.assertEqual(mail["To"], "operator@gmail.com")
-            self.assertIn("2026-11-30", mail["Subject"])
-            self.assertIn("2026-11-23 00:00:30 CET", mail.get_content())
+            self.assertIn(str(scheduled.target), mail["Subject"])
+            self.assertIn("2026-12-08 07:00:00 CET", mail.get_content())
             self.assertIn(ORIGIN + "/", mail.get_content())
-        self.assertFalse(scheduled.intent.exists())
+        self.assertFalse(scheduled.intent().exists())
 
         fake = FakePlaywright()
 
@@ -397,7 +397,7 @@ class MobileEntryPointTests(unittest.TestCase):
         code, trace = scheduled.run_entry(during_launch=read_installed_state)
         self.assertEqual(code, 0)
         self.assertEqual(trace[-1]["outcome"], "confirmed")
-        self.assertEqual(scheduled.form.clicks, 1)
+        self.assertTrue(scheduled.creates, "the renewed session must reach Bookker")
         if os.environ.get("BOOKKER_OFFLINE_TRACE") == "1":
             print(json.dumps(trace[-1]))
 

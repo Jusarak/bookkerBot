@@ -83,7 +83,8 @@ one `POST /api/v1/parkings/bookings/manual` per slot, in batches that each leave
 the browser in a single turn of its event loop and follow one another with no
 delay, preferring the slot numbers you choose and then ascending. No
 availability search and no DOM in the path. Bookker can accept more than one,
-so the worker keeps the first and deletes the rest.
+so the worker keeps the first and deletes the rest. When every slot on the floor
+is taken it falls through to the next floor and asks there.
 
 [Concurrent release attempts](deploy/README.md#concurrent-release-attempts)
 covers the direct calls, how refusals arrive as HTTP 200, the daily cap the

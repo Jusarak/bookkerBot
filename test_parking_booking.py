@@ -47,7 +47,6 @@ class OfflineForm:
         self.after_book = ("Bookker showed no recognized response within the wait period.", None)
         self.floor = "Parking Torres Quevedo"
         self.space = "PTQ-123"
-        self.ranked_spaces = None  # Set a list to offer one space per concurrent rank.
         self.span = ("07:00", "23:00")
         self.details = None
         self.linked = {}
@@ -99,15 +98,11 @@ class OfflineForm:
             return None  # One displayed shift has ended.
         return self.span, False
 
-    def select_space(self, building, floor, span, spot_name, spot_id, *, require_material, rank=0):
+    def select_space(self, building, floor, span, spot_name, spot_id, *, require_material):
         assert span == self.span
         assert require_material == (self.day.day == 26 or self.floor == "Parking Superficie C")
-        if rank >= len(self.ranked_spaces or [self.space]):
-            return None  # The other concurrent attempts own every space Bookker offered.
         if self.day == date(2026, 11, 22):
             return None  # No space is available for the requested interval.
-        if self.ranked_spaces:
-            self.space = self.ranked_spaces[rank]
         return SpaceChoice(self.space, material=require_material)
 
     def booking_details(self, base_url, day, record, space):
@@ -1205,7 +1200,7 @@ class ParkingCommandTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "unknown")
         self.assertEqual(result["submission_observation"]["book"], self.form.after_book[0])
         choose.assert_called_once_with("NEWTON", "Parking Torres Quevedo", ("07:00", "23:00"),
-                                       "PTQ-123", None, require_material=True, rank=0)
+                                       "PTQ-123", None, require_material=True)
         self.assertEqual(self.form.events, ["reload", "book", "observe", "reload"])
         self.assertEqual(self.form.bookings_reads, [(26, True), (26, True)])
         self.assertEqual(self.form.intent.read_bytes(), original)

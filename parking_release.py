@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from bookker_bot import BookkerClient
-from parking_fanout import ReleaseWindow, direct_release, release_duplicates, run_attempts, summarize
+from parking_fanout import ReleaseWindow, direct_release
 from parking_notify import RenewalMail, alert_expiry, session_generation
 from parking_schedule import (
     DEFAULT_FANOUT, EXAMPLE, MAX_FANOUT, PRODUCTION, Schedule, ZONE, render_timer,
@@ -51,8 +51,7 @@ def run_release(schedule, clock, state, make_client, emit, *, dry_run, keep_dupl
             emit(line)
 
     window = ReleaseWindow(occurrence, clock, record)
-    window.note("wake", at=at, dry_run=dry_run, requests=schedule.fanout,
-                mode="direct" if schedule.direct else "browser")
+    window.note("wake", at=at, dry_run=dry_run, requests=schedule.fanout)
     target = occurrence.target.isoformat()
     try:
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -65,21 +64,11 @@ def run_release(schedule, clock, state, make_client, emit, *, dry_run, keep_dupl
                 return "competing", {}
             session = state / "session.json"
             generation = session_generation(session)
-            if schedule.direct:
-                status, message, detail = direct_release(
-                    schedule, occurrence, state, clock, lambda: make_client(session), record,
-                    dry_run=dry_run, keep_duplicates=keep_duplicates,
-                )
-                expired = bool(detail.pop("session_expired", False))
-            else:
-                attempts = run_attempts(schedule, occurrence, state, WallClock,
-                                        lambda: make_client(session), record, dry_run=dry_run)
-                released, unresolved = [], []
-                if not keep_duplicates:
-                    released, unresolved = release_duplicates(attempts, state, lambda: make_client(session),
-                                                              record, window=window)
-                status, message, detail = summarize(attempts, released=released, unresolved=unresolved)
-                expired = any(attempt.result.get("session_expired") for attempt in attempts)
+            status, message, detail = direct_release(
+                schedule, occurrence, state, clock, lambda: make_client(session), record,
+                dry_run=dry_run, keep_duplicates=keep_duplicates,
+            )
+            expired = bool(detail.pop("session_expired", False))
             if (status == "auth_required" or expired) and not dry_run:
                 try:
                     notice = alert_expiry(session, generation, occurrence, RenewalMail)
@@ -115,7 +104,7 @@ def madrid_moment(value):
 def one_off(args, parser):
     """Build a single-occurrence policy for an operator-run live test."""
     schedule = Schedule(args.at.time(), (args.at.date().weekday(),), args.building, args.floor,
-                        fanout=args.fanout, direct=not args.browser)
+                        fanout=args.fanout, fallback_floors=tuple(args.fallback_floor or ()))
     occurrence = schedule.occurrence(args.at.date())
     if occurrence is None:
         parser.error("That Madrid wall time does not exist on that date. Choose another instant.")
@@ -137,8 +126,8 @@ def main(argv=None):
     live.add_argument("--floor", required=True)
     live.add_argument("--fanout", type=int, default=DEFAULT_FANOUT, choices=range(1, MAX_FANOUT + 1),
                       metavar=f"1-{MAX_FANOUT}", help="Concurrent reservation requests, one per slot")
-    live.add_argument("--browser", action="store_true",
-                      help="Use the slower results-list fallback instead of Bookker's API")
+    live.add_argument("--fallback-floor", action="append", metavar="FLOOR",
+                      help="Floor to try once the one above is full; repeatable, in order")
     live.add_argument("--state-dir", type=Path, required=True,
                       help="State directory holding session.json, normally /var/lib/bookker-parking")
     live.add_argument("--confirm", action="store_true",
@@ -170,7 +159,7 @@ def main(argv=None):
         schedule, occurrence = one_off(args, parser)
         if args.plan:
             journal({"event": "live_test_plan", "requests": schedule.fanout,
-                     "mode": "direct" if schedule.direct else "browser",
+                     "floors": list(schedule.floors),
                      "wake_at": occurrence.wake.astimezone(ZONE).isoformat(),
                      "release_at": occurrence.release.astimezone(ZONE).isoformat(),
                      "close_at": occurrence.close.astimezone(ZONE).isoformat(),

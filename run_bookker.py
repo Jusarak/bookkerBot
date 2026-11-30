@@ -23,10 +23,9 @@ def iso_date(value):
 
 def main():
     ap = argparse.ArgumentParser(description="Bookker helper")
-    ap.add_argument("cmd", choices=["save-session", "list", "book", "cancel"], help="Action to perform")
+    ap.add_argument("cmd", choices=["save-session", "book", "cancel"], help="Action to perform")
     ap.add_argument("--url")
     ap.add_argument("--auth", default="auth_state.json", help="Path to storage state JSON")
-    ap.add_argument("--api-host-hint")
     ap.add_argument("--headful", action="store_true", help="Run with visible browser")
     ap.add_argument("--slowmo", type=int, default=0, help="Slow motion ms")
     ap.add_argument("--building")
@@ -88,7 +87,6 @@ def main():
     client = BookkerClient(
         base_url=args.url or os.environ.get("BOOKKER_URL", "https://webapp.bookkercorp.com/"),
         auth_state_path=args.auth,
-        api_host_hint=args.api_host_hint or os.environ.get("BOOKKER_API_HOST_HINT"),
         headless=not args.headful,
         slow_mo_ms=args.slowmo,
         channel=os.environ.get("PLAYWRIGHT_CHANNEL", "msedge"),
@@ -124,19 +122,7 @@ def main():
             print(json.dumps(result, ensure_ascii=False))
             return
 
-        if args.cmd == "save-session":
-            client.save_session()
-            return
-
-        client.open_with_session()
-        spots = client.read_availability(floor_label=floor)
-        if not spots:
-            print("No spots captured yet. Check the JSON files under ./captures and refine url matchers/paths.")
-            return
-        print("\nOpen (or unknown) spots:")
-        for spot in spots:
-            if spot.available is True or spot.available is None:
-                print(f"- {spot.name or spot.id}   id={spot.id}   avail={spot.available}")
+        client.save_session()
 
     finally:
         client.close()

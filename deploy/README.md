@@ -3,11 +3,11 @@
 The booking worker runs as `marcos` on the `debian-server-hk` host. It follows
 the finAnalyser service convention of a oneshot, a separate calendar timer and
 JSON diagnostics in journald. The booking worker opens outbound connections and
-systemd owns the wake-up. One run opens one browser per concurrent attempt and
-closes every Playwright context and browser before it exits. The service has a
-six-minute hard limit, followed by at most five seconds for termination of its
-process group. That covers the warm-up, the release window, bounded Bookings
-readback after each submission and the cancellation of any duplicate.
+systemd owns the wake-up. One run opens one browser, posts every reservation
+from it and closes its Playwright context and browser before it exits. The
+service has a three-minute hard limit, followed by at most five seconds for
+termination of its process group. That covers the warm-up, the release window,
+the Bookings readback and the deletion of any duplicate.
 
 ## Phone sign-in and session keepalive
 
@@ -197,9 +197,18 @@ holding the slot names, reservation ids, per-request latency and Bookker's own
 answer for anything it refused. The journal keeps counts only, so space names
 and reservation ids stay out of the log.
 
-`--browser` on `live-test`, or `direct=False` in the schedule, selects the older
-path that drives the results list with one browser per attempt. It is slower and
-needs far more memory; keep it only as a fallback if Bookker changes its API.
+When every slot on the floor refuses, the worker moves to the next floor in
+`fallback_floors` and posts that floor's batches the same way. The fallback is
+only ever reached once the floor above it has answered every request, so a free
+slot on the preferred floor always wins. `floor_exhausted` marks each fall
+through, every journal line and receipt row carries its `floor`, and the exit
+line lists `floors_tried` and the `floor` the kept reservation sits on.
+
+There is no results-list fallback. Driving the visible form takes a search, a
+loading wait, a list render, a row click and a review step, which cannot win a
+contested release, so keeping it as a fallback would keep something that does
+not do the job. If Bookker ever changes its API, book by hand with
+`run_bookker.py book` while the calls are brought back into line.
 
 ## Schedule and settings
 
@@ -223,8 +232,9 @@ four choices before installation.
   and produces more duplicates to delete.
 - `preferred_slots` are the slot numbers to ask for first, in that order,
   default `(8, 9, 10, 11, 12)`. Everything else follows ascending.
-- `direct` stays `True` to post to Bookker's API. Set it to `False` only to fall
-  back to driving the results list, which also caps `fanout` at `10`.
+- `fallback_floors` are the floors to try, in order, once every slot on the
+  floor above has refused. It defaults to `("Parking Torres Quevedo",)`. Use an
+  empty tuple to stay on one floor. A floor may not list itself.
 
 The checked-in policy books **Tuesdays and Thursdays** with a `07:00:00` Madrid
 release. Change `parking_weekdays` for other days and regenerate the timer.
@@ -235,13 +245,12 @@ The worker takes the target date from the intended Madrid release date plus seve
 including when the timer wakes on the previous day. Bookker's own
 `parkingRule.maximumAdvance` is exactly seven days, which this matches.
 
-In direct mode the wake is 60 elapsed seconds before release whatever the
-fan-out, because one page resolves everything and one browser posts every
-request. Warm-up took under four seconds in the live runs. The browser fallback
-instead wakes 12 elapsed seconds per attempt, never less than 60, and needs
-roughly 300-400 MB per attempt. Regenerate and reinstall the timer whenever the
-wake changes, and check a dry run on the host first: it warms up and reads
-release-time availability without posting anything.
+The wake is 60 elapsed seconds before release whatever the fan-out, because one
+page resolves everything and one browser posts every request. Warm-up took under
+four seconds in the live runs, including resolving both floors. One headless
+Chromium needs roughly 300-400 MB. Check a dry run on the host first: it warms
+up and reads release-time availability for every floor without posting
+anything.
 
 ```sh
 sudo -u marcos .venv/bin/python -B parking_release.py run --dry-run
@@ -498,16 +507,13 @@ and `burst_ms`, and `readback` how many Bookker then listed. In the browser
 fallback every line carries its `attempt` number instead, with `date_dispatch`
 and `refresh_dispatch` per attempt. `form_refresh_dispatch` appears if the warmed calendar still has a
 stale horizon and the worker reloads it once in the same browser context.
-`submit_dispatch` and any `final_submit_dispatch` are timestamps at the local
-Playwright call in the browser fallback, where `confirmation_observed` records
-the observation from reloaded Bookings and `attempt_exit` each attempt's
-outcome. The exit line adds the request count, a count of `outcomes`, the
-`confirmed` requests, the one `kept`, the `released` duplicates and the
-`receipt` filename. In direct mode read `dispatch_spread_ms` to see how tightly
-the requests left the host: it was 15.8 ms for ten requests in the live run, and
-a much larger spread means the host was starved at the release instant. Subtract
-the planned wake offset, −60000 ms in direct mode, from the `wake` offset to
-measure worker startup delay. Subtract `submit_dispatch` from
+The exit line adds the request count, a count of `outcomes`, `floors_tried`,
+the `confirmed` requests, the one `kept`, the `released` duplicates and the
+`receipt` filename. Read `batch_spread_ms` to see how tightly each batch left
+the host: it was 11.8 ms for a batch of seven in the live run, and a much larger
+spread means the host was starved at the release instant. Subtract the planned
+wake offset of −60000 ms from the `wake` offset to measure worker startup
+delay. Subtract `submit_dispatch` from
 `confirmation_observed` to measure the elapsed time to local verification,
 including Bookker and UI/readback latency. The remote confirmation time and
 availability of any particular space depend on Bookker.
@@ -551,6 +557,7 @@ Print the instants first and check them against Bookker's real release time.
 cd /home/marcos/workspace/code/bookkerBot
 sudo -u marcos .venv/bin/python -B parking_release.py live-test --plan --confirm \
   --at 2026-12-05T07:00:00 --building NEWTON --floor 'Parking Superficie C' \
+  --fallback-floor 'Parking Torres Quevedo' \
   --state-dir /var/lib/bookker-parking
 ```
 
@@ -721,22 +728,6 @@ preferring slots `08`-`12`, left within 11.8 ms with all answers back in
 batch was needed, `08` was kept and the other two deleted in about 420 ms each.
 A single create answers in roughly 150 ms. The worker exited `confirmed` 1.2 s
 after the release instant.
-
-The concurrent fixture runs `parking_release.py run` with a ten-attempt example
-schedule, one synthetic browser and clock per attempt, and a synthetic
-cancellation transport. Each attempt blocks at a barrier after its release gate,
-so the fixture fails unless all ten reach the release instant at the same time.
-Replacing the coordinator with a sequential loop fails six of its seven cases
-and takes 120 seconds instead of 0.5. In the fixture all ten attempts recorded `date_dispatch` at 0 ms
-and `submit_dispatch` at +58 ms, saved ten distinct spaces to ten
-`attempt-NN.intent.json` files, and verified their own reservation from a
-reloaded Bookings list that also contained the other nine. The worker then kept
-attempt `0` and released the other nine. Other cases cover a floor with fewer
-spaces than attempts, Bookker accepting only one attempt, a duplicate whose
-cancellation stays unverified and fails the oneshot, `--keep-duplicates`, and an
-expired session that alerts once for the whole fan-out. The offsets are
-synthetic; real browser, disk and network overhead and the actual spread between
-attempts can only be read from the host journal.
 
 The phone fixture runs the renewal entry point, dispatches HTTP requests
 through the production handler and substitutes a local identity provider and
