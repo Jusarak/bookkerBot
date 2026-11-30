@@ -532,7 +532,20 @@ including when the timer wakes on the previous day. Bookker's own
 The wake is 60 elapsed seconds before release whatever the fan-out, because one
 page resolves everything and one browser posts every request. Warm-up took under
 four seconds in the live runs, including resolving both floors. One headless
-Chromium needs roughly 300-400 MB. Check a dry run on the host first: it warms
+Chromium needs roughly 300-400 MB.
+
+Two seconds before release the worker primes the create URL with one GET. Each
+create carries the app's custom headers, so the browser would otherwise ask
+Bookker for permission with an extra OPTIONS round trip (about 40 ms) before the
+first POST could leave. Bookker caches that answer for 30 minutes and lists every
+method, but echoes only the headers asked for. A GET with the burst's own headers
+therefore covers its POSTs. The GET also reopens the HTTP/2 connection if it
+closed during the idle warm-up wait, which would otherwise add a TCP and TLS
+handshake (about 85 ms) to the burst. Bookker answers the GET itself with an
+error and creates nothing. The journal records it as `primed` with that status
+and its latency. A failed prime is recorded and the burst still fires on time.
+Firing from inside the page instead of waking Python measured about 1 ms faster,
+so the worker keeps its simpler Python wait. Check a dry run on the host first: it warms
 up and reads release-time availability for every floor without posting
 anything.
 

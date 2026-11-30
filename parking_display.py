@@ -193,76 +193,132 @@ def map_url(snapshot, plan):
     return f"/map/{snapshot['date']}/{plan['sha256']}.png"
 
 
+# Inline icons: no requests, and the CSP allows inline SVG markup.
+CAR_ICON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11l1.6-4.2A2 2 0 0 1 8.5 5.5h7a2 2 0 0 1 '
+            '1.9 1.3L19 11m-14 0h14m-14 0a2 2 0 0 0-2 2v3h18v-3a2 2 0 0 0-2-2M6 16v2m12-2v2"/>'
+            '<circle cx="7.5" cy="13.5" r=".6"/><circle cx="16.5" cy="13.5" r=".6"/></svg>')
+DESK_ICON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h18M5 9v10m14-10v10M5 14h5M9 4h6v5H9z"/>'
+             '</svg>')
+
+STYLE = """
+  :root { color-scheme: light dark;
+    --bg: #f4f5f7; --card: #ffffff; --text: #15191f; --muted: #5f6774; --line: #e2e5ea;
+    --ok: #16794a; --ok-bg: #e3f4ea; --warn: #94570a; --warn-bg: #fbefd9;
+    --none: #59606c; --none-bg: #eceef2; --accent: #2563eb; --ring: #ffffff; }
+  @media (prefers-color-scheme: dark) { :root {
+    --bg: #0e1115; --card: #171b21; --text: #e9ecf1; --muted: #9ba3b0; --line: #262c35;
+    --ok: #63d69b; --ok-bg: #13301f; --warn: #f0b75a; --warn-bg: #36280f;
+    --none: #a4acb8; --none-bg: #232831; --accent: #5b8cff; --ring: #171b21; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         -webkit-font-smoothing: antialiased; }
+  main { max-width: 34rem; margin: 0 auto; padding: 1.5rem 1rem 2.5rem; display: grid; gap: .9rem; }
+  header { padding: 0 .25rem .25rem; }
+  .eyebrow { margin: 0; font-size: .78rem; font-weight: 600; letter-spacing: .08em;
+             text-transform: uppercase; color: var(--muted); }
+  h1 { margin: .15rem 0 0; font-size: 1.45rem; font-weight: 700; letter-spacing: -.01em; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 1.1rem 1.1rem 1.2rem;
+          box-shadow: 0 1px 2px rgb(16 24 40 / .04), 0 4px 16px rgb(16 24 40 / .04); }
+  .head { display: flex; align-items: center; gap: .6rem; }
+  .head svg { width: 1.35rem; height: 1.35rem; fill: none; stroke: currentColor; stroke-width: 1.7;
+              stroke-linecap: round; stroke-linejoin: round; color: var(--muted); flex: none; }
+  .head svg circle { fill: currentColor; }
+  .kind { font-weight: 600; flex: 1; }
+  .pill { font-size: .78rem; font-weight: 650; padding: .2rem .6rem; border-radius: 999px;
+          color: var(--none); background: var(--none-bg); white-space: nowrap; }
+  .ok .pill { color: var(--ok); background: var(--ok-bg); }
+  .warn .pill { color: var(--warn); background: var(--warn-bg); }
+  .lot { margin: .9rem 0 0; color: var(--muted); font-size: .92rem; }
+  .space { margin: .1rem 0 0; font-size: clamp(2.2rem, 11vw, 3.4rem); font-weight: 800; line-height: 1.1;
+           letter-spacing: -.02em; font-variant-numeric: tabular-nums; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .detail { margin: .7rem 0 0; color: var(--muted); }
+  figure { position: relative; margin: 1rem 0 0; border-radius: 12px; overflow: hidden;
+           border: 1px solid var(--line); background: #fff; }
+  img { display: block; width: 100%; height: auto; }
+  .marker { position: absolute; width: 1.25rem; height: 1.25rem; transform: translate(-50%, -50%);
+            border-radius: 50%; background: var(--accent); border: 3px solid var(--ring);
+            box-shadow: 0 1px 4px rgb(0 0 0 / .35); pointer-events: none; }
+  .marker::after { content: ""; position: absolute; inset: -3px; border-radius: 50%;
+                   border: 2px solid var(--accent); animation: pulse 1.8s ease-out infinite; }
+  @keyframes pulse { from { transform: scale(1); opacity: .9; } to { transform: scale(2.6); opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .marker::after { animation: none; opacity: 0; } }
+  footer { padding: 0 .25rem; font-size: .85rem; color: var(--muted); }
+  footer p { margin: 0; }
+  .alert { color: var(--warn); font-weight: 600; margin-top: .2rem; }
+"""
+
+
+def card(kind, icon, tone, pill, body):
+    return (f'<section class="card {tone}" aria-label="{kind}"><div class="head">{icon}'
+            f'<span class="kind">{kind}</span><span class="pill">{pill}</span></div>{body}</section>')
+
+
 def render_page(snapshot, now):
     day = now.date()
     date_label = f"{day:%A}, {day.day} {day:%B %Y}"
+    failed = bool(snapshot.get("failed"))
     if not snapshot:
-        result = "<p>Booking status unavailable</p>"
+        parking = card("Parking", CAR_ICON, "warn", "Unavailable", '<p class="detail">Booking status unavailable</p>')
         verification = ""
     else:
         verified = datetime.fromisoformat(snapshot["verified_at"]).astimezone(ZONE)
         age_label = ""
-        if snapshot.get("failed"):
+        if failed:
             minutes = int((now.timestamp() - verified.timestamp()) // 60)
             hours, minutes = divmod(minutes, 60)
             age = f"{hours}h {minutes}m" if hours else f"{minutes}m"
             age_label = f" · {age} ago"
         verification = (f'<p class="verification">Last verified '
                         f'<time datetime="{verified.isoformat()}">{verified:%H:%M %Z}</time>{age_label}</p>')
-        if snapshot.get("failed"):
-            verification += "<p>Bookker verification failed</p>"
+        if failed:
+            verification += '<p class="alert">Bookker verification failed</p>'
         booking = snapshot["booking"]
         if booking:
             lot, space = escape(booking["lot"]), escape(booking["space"])
-            result = f'<p class="lot">{BUILDING} / {lot}</p><p class="space">{space}</p>'
+            body = f'<p class="lot">{BUILDING} · {lot}</p><p class="space">{space}</p>'
             plan = booking["map"]
             if plan:
-                result += (f'<figure><img src="{map_url(snapshot, plan)}" alt="{lot}, bay {space} marked">'
-                           f'<span class="marker" aria-hidden="true" '
-                           f'style="left:{plan["x"]}%;top:{plan["y"]}%"></span></figure>')
+                body += (f'<figure><img src="{map_url(snapshot, plan)}" alt="{lot}, bay {space} marked">'
+                         f'<span class="marker" aria-hidden="true" '
+                         f'style="left:{plan["x"]}%;top:{plan["y"]}%"></span></figure>')
             else:
-                result += "<p>Map unavailable</p>"
-        elif snapshot.get("failed"):
-            result = "<p>Booking status unavailable</p>"
+                body += '<p class="detail">Map unavailable</p>'
+            parking = card("Parking", CAR_ICON, "warn" if failed else "ok", "Stale" if failed else "Booked", body)
+        elif failed:
+            parking = card("Parking", CAR_ICON, "warn", "Unavailable",
+                           '<p class="detail">Booking status unavailable</p>')
         else:
-            result = "<p>No parking booking today</p>"
+            parking = card("Parking", CAR_ICON, "none", "None", '<p class="detail">No parking booking today</p>')
 
     desk = snapshot.get("desk")
     if desk not in ("booked", "empty"):
-        desk_text = f"Desk {parking_desk.CODE} booking status unknown"
-    elif snapshot.get("failed"):
-        desk_text = f"Desk {parking_desk.CODE} booking status stale"
+        tone, pill, desk_text = "warn", "Unknown", f"Desk {parking_desk.CODE} booking status unknown"
+    elif failed:
+        tone, pill, desk_text = "warn", "Stale", f"Desk {parking_desk.CODE} booking status stale"
     elif desk == "booked":
+        tone, pill = "ok", "Booked"
         desk_text = f"Desk {parking_desk.CODE} booked · {parking_desk.BUILDING}, {parking_desk.FLOOR}"
     else:
-        desk_text = f"No booking for desk {parking_desk.CODE} today"
+        tone, pill, desk_text = "none", "None", f"No booking for desk {parking_desk.CODE} today"
+    desk_card = card("Desk", DESK_ICON, tone, pill, f'<p class="detail">{desk_text}</p>')
 
     return f"""<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0e1115" media="(prefers-color-scheme: dark)">
 <title>Today's parking</title>
-<style>
-  :root {{ color-scheme: light; font-family: system-ui, sans-serif; color: #172528; background: #f3f6f5; }}
-  body {{ margin: 0; }}
-  main {{ max-width: 42rem; margin: 0 auto; padding: 1.25rem 1rem 2rem; }}
-  h1 {{ font-size: 1.4rem; margin: 0 0 .25rem; }}
-  time, .verification {{ color: #45605e; }}
-  .lot {{ font-weight: 600; margin: 1.25rem 0 0; }}
-  .space {{ font: 800 clamp(1.7rem, 8vw, 3rem)/1.2 system-ui, sans-serif; margin: .25rem 0 1rem;
-            white-space: pre-wrap; overflow-wrap: anywhere; }}
-  figure {{ position: relative; margin: 0; }}
-  img {{ display: block; width: 100%; height: auto; }}
-  .marker {{ position: absolute; transform: translate(-50%, -50%); box-sizing: border-box;
-             width: 1.3rem; height: 1.3rem; border: 3px solid white; border-radius: 50%;
-             background: #d60c39; box-shadow: 0 0 0 2px #4c0011; pointer-events: none; }}
-</style>
+<style>{STYLE}</style>
 <main>
-  <h1>Today's parking</h1>
-  <time datetime="{day.isoformat()}">{date_label}</time>
-  {result}
-  <p>{desk_text}</p>
-  {verification}
+  <header>
+    <p class="eyebrow">Today's parking</p>
+    <h1><time datetime="{day.isoformat()}">{date_label}</time></h1>
+  </header>
+  {parking}
+  {desk_card}
+  <footer>{verification}</footer>
 </main>
 </html>"""
 

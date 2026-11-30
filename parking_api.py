@@ -211,6 +211,22 @@ class ApiSession:
             "batches": [[{"id": slot, "name": name} for slot, name in batch] for batch in batches],
         })
 
+    def prime(self, *, timeout=1_500):
+        """Warm the create URL's CORS preflight and connection without creating anything.
+
+        Each create carries the app's custom headers, so the browser must first ask
+        Bookker with an OPTIONS round trip. Bookker allows every method and caches
+        the answer for 30 minutes, but echoes only the headers asked for. A GET to the
+        same URL with the same headers caches that answer for the burst's POSTs and
+        leaves the HTTP/2 connection open. Bookker answers the GET itself with an
+        error, so its status only shows that the round trip completed.
+        """
+        answer = self.page.evaluate(FETCH_JSON, {
+            "origin": API_ORIGIN, "path": CREATE_PATH, "method": "GET", "headers": self.headers,
+            "body": None, "timeout_ms": timeout,
+        })
+        return answer["status"]
+
     def free(self, identity, target, *, timeout=15_000):
         """Availability, for the record only. Never gates a reservation."""
         start, end = identity.window(target)

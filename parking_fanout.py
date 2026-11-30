@@ -1,11 +1,10 @@
-"""Concurrent release attempts for every offered space, reconciled to one reservation.
+"""Post one reservation per parking slot at the release instant, reconciled to one.
 
 The release instant is the only moment Bookker exposes next week's inventory, so a
-sequential search would hand the remaining spaces to faster accounts. Every attempt
-warms its own browser, waits on the same synchronized instant, claims a different
-rank in the results list and submits as soon as its own form is valid. Bookker may
-accept more than one, so the coordinator keeps the lowest-ranked confirmation and
-cancels the rest through the existing cancellation flow.
+sequential search would hand the remaining spaces to faster accounts. One warmed
+page resolves every identifier, primes the create URL just before release and posts
+the slots in back-to-back batches. Bookker may accept more than one, so the worker
+keeps the first confirmation and cancels the rest.
 """
 
 
@@ -16,6 +15,10 @@ from bookker_common import MADRID, write_json
 from parking_schedule import WARMUP, ZONE
 
 DISPATCH_CAP_MS = 5000
+# Prime this long before release: past any idle-connection timeout of the warm-up
+# wait, and long enough for PRIME_TIMEOUT_MS to finish before the burst.
+PRIME_LEAD_SECONDS = 2.0
+PRIME_TIMEOUT_MS = 1500
 
 
 class ReleaseClosed(Exception):
@@ -44,12 +47,17 @@ class ReleaseWindow:
                    "target_date": self.occurrence.target.isoformat(),
                    "offset_ms": round((at - release).total_seconds() * 1000, 3), **fields})
 
-    def wait(self):
+    def wait(self, prime=None):
+        """Sleep until release, running `prime` PRIME_LEAD_SECONDS before it when there is time."""
         at = self.clock.now()
         self.note("prepared", at=at)
         seconds = (self.occurrence.release - at).total_seconds()
         if seconds > WARMUP.total_seconds():
             raise ReleaseClosed
+        if prime is not None and seconds > PRIME_LEAD_SECONDS:
+            self.clock.sleep(seconds - PRIME_LEAD_SECONDS)
+            prime()
+            seconds = (self.occurrence.release - self.clock.now()).total_seconds()
         if seconds > 0:
             self.clock.sleep(seconds)
         self.dispatch("release_open")
@@ -119,7 +127,17 @@ def direct_release(schedule, occurrence, state, clock, make_client, emit, *, dry
                        for name, _, slots, _ in plans],
         })
         window.preparation_remaining()
-        window.wait()
+
+        def prime():
+            # Priming only saves time. A failure must never cost the release.
+            started = clock.monotonic()
+            try:
+                status = session.prime(timeout=PRIME_TIMEOUT_MS)
+            except Exception:
+                status = None
+            window.note("primed", http=status, latency_ms=round((clock.monotonic() - started) * 1000, 3))
+
+        window.wait(prime)
         if dry_run:
             free = {}
             for index, (name, identity, _, _) in enumerate(plans):

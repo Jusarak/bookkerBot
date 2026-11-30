@@ -254,6 +254,8 @@ class DirectReleaseTests(unittest.TestCase):
         self.desk_free_calls = []
         self.desk_resources = desk_catalogue()
         self.desk_mode = "available"
+        self.primes = []
+        self.prime_fails = False
 
     # --- fake Bookker -------------------------------------------------------
     def rows(self, slots):
@@ -292,6 +294,13 @@ class DirectReleaseTests(unittest.TestCase):
             return {"status": 200, "json": {"freeResources": resources}}
         if path == DESK_CREATE:
             return self.create_desk(method, arg["body"])
+        if path == parking_api.CREATE_PATH and method == "GET":
+            # The prime: Bookker has no GET there, so it answers with an error.
+            self.assertIsNone(arg["body"])
+            self.primes.append(path)
+            if self.prime_fails:
+                raise TimeoutError("simulated hung prime")
+            return {"status": 405, "json": {"status": 405, "error": "Method Not Allowed"}}
         if path.startswith("/api/v1/buildings/"):
             prefix = PREFIX[next(name for name, floor in FLOORS.items() if floor in path)]
             # Bookker returns its own arbitrary order; the worker must sort it.
@@ -775,6 +784,28 @@ class DirectReleaseTests(unittest.TestCase):
         burst = next(line for line in self.lines if line["event"] == "burst_dispatch")
         self.assertGreaterEqual(opened["offset_ms"], 0)
         self.assertGreaterEqual(burst["offset_ms"], opened["offset_ms"])
+
+
+    def test_create_url_is_primed_once_just_before_release(self):
+        self.run_direct()
+        events = self.events()
+        primed = next(line for line in self.lines if line["event"] == "primed")
+        self.assertEqual(primed["http"], 405)
+        self.assertEqual(len(self.primes), 1)
+        self.assertAlmostEqual(primed["offset_ms"], -parking_fanout.PRIME_LEAD_SECONDS * 1000, delta=1)
+        self.assertLess(events.index("prepared"), events.index("primed"))
+        self.assertLess(events.index("primed"), events.index("release_open"))
+        self.assertLess(events.index("release_open"), events.index("burst_dispatch"))
+
+    def test_failed_prime_never_delays_or_blocks_the_burst(self):
+        self.prime_fails = True
+        status, _, _ = self.run_direct()
+        self.assertEqual(status, "confirmed")
+        primed = next(line for line in self.lines if line["event"] == "primed")
+        self.assertIsNone(primed["http"])
+        opened = next(line for line in self.lines if line["event"] == "release_open")
+        self.assertEqual(opened["offset_ms"], 0)
+        self.assertTrue(self.creates)
 
 
 class OperatorCommandTests(unittest.TestCase):

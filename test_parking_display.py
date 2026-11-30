@@ -232,7 +232,7 @@ class DailyDisplayTests(unittest.TestCase):
         self.rows = [parking, desk_row(day)]
         self.assertEqual(self.refresh(), 0)
         self.assertEqual(self.booking_reads, 1)
-        self.assertIn(f"<p>{full}</p>", self.visit()[0])
+        self.assertIn(f">{full}</p>", self.visit()[0])
         self.assert_map(SC, "PKC/08", plan, 20, 75)
 
         moved_floor = desk_row(day)
