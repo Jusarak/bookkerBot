@@ -15,7 +15,7 @@ from pathlib import Path
 
 from bookker_bot import BookkerClient
 from bookker_common import MADRID
-from parking_api import ACCESS_PATH, CONFIRMED, ApiProblem, ApiSession, capturing, parking_floor
+from parking_api import ACCESS_PATH, CONFIRMED, ApiProblem, ApiSession, capturing, open_signed_in, parking_floor
 import parking_desk
 from parking_fanout import ReleaseWindow, direct_release
 from parking_notify import RenewalMail, alert_expiry, session_generation
@@ -176,7 +176,7 @@ def with_session(session, work, *, make_client=None):
     """Open the saved session, hand an ApiSession to `work`, and always close up."""
     client, capture = capturing(lambda: (make_client or make_bookker_client)(session))
     try:
-        client.open_with_session(timezone_id=MADRID)
+        open_signed_in(client, capture, timezone_id=MADRID)
         return work(ApiSession(client.page, capture.headers))
     finally:
         client.close()

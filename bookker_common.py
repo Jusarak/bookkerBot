@@ -36,3 +36,22 @@ def write_json(path: Path, data: dict, *, exclusive=False):
 def same_origin(url, base_url):
     current, expected = urlsplit(url), urlsplit(base_url)
     return (current.scheme, current.netloc) == (expected.scheme, expected.netloc)
+
+
+def saved_account_email(state):
+    """The one Microsoft account a saved browser session signed in with, or None.
+
+    Bookker's web app keeps MSAL's account record in localStorage. Its username is
+    the address Bookker's own login page asks for.
+    """
+    emails = set()
+    for origin in (state or {}).get("origins") or ():
+        for item in origin.get("localStorage") or ():
+            try:
+                record = json.loads(item.get("value") or "")
+            except (TypeError, ValueError):
+                continue
+            if (isinstance(record, dict) and record.get("authorityType") and isinstance(record.get("username"), str)
+                    and "@" in record["username"]):
+                emails.add(record["username"])
+    return emails.pop() if len(emails) == 1 else None

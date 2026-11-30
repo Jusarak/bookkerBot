@@ -8,9 +8,12 @@ from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from bookker_common import MADRID, same_origin
+from bookker_common import MADRID, same_origin, saved_account_email
 from bookker_signin import MICROSOFT, autofill
-from parking_api import API_ORIGIN, BOOKINGS_PATH, FETCH_JSON, FORWARDED, HeaderCapture
+from parking_api import (
+    API_ORIGIN, BOOKINGS_PATH, BOOKKER_WEBAPP, FETCH_JSON, FORWARDED, LOGIN_EMAIL, RELOGIN_TIMEOUT_MS,
+    HeaderCapture,
+)
 
 WIDTH, HEIGHT = 420, 690
 PROBE_ATTEMPTS, PROBE_INTERVAL_MS = 25, 200
@@ -132,6 +135,25 @@ class BrowserViewer:
         await self.stack.aclose()
 
 
+async def resume_login(page, email):
+    """Enter the saved account's email on Bookker's login page after its idle logout.
+
+    Never types a password or acts on a Microsoft page. Returns True when submitted.
+    """
+    if not email or not same_origin(page.url, BOOKKER_WEBAPP):
+        return False
+    field = page.locator(LOGIN_EMAIL)
+    try:
+        await field.first.wait_for(state="visible", timeout=5_000)
+    except Exception:
+        return False
+    if await field.count() != 1:
+        return False
+    await field.fill(email)
+    await field.press("Enter")
+    return True
+
+
 async def validate_session(base_url, state):
     """Confirm the candidate session reaches Bookker's API and return the state it issues.
 
@@ -153,6 +175,13 @@ async def validate_session(base_url, state):
             if capture.headers:
                 break
             await page.wait_for_timeout(PROBE_INTERVAL_MS)
+        if not capture.headers and await resume_login(page, saved_account_email(state)):
+            # Bookker's idle logout. Microsoft may pass through silently, so only
+            # a sign-in page that remains at the end means a real sign-in is needed.
+            for _ in range(RELOGIN_TIMEOUT_MS // PROBE_INTERVAL_MS):
+                if capture.headers:
+                    break
+                await page.wait_for_timeout(PROBE_INTERVAL_MS)
         if not capture.headers:
             if same_origin(page.url, MICROSOFT):
                 raise SignInRequired

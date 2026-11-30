@@ -788,6 +788,16 @@ sed -n 's/^OnCalendar=//p' "$release_units/"*.timer |
   while IFS= read -r calendar; do TZ=Europe/Madrid systemd-analyze calendar --iterations=3 "$calendar"; done
 ```
 
+Bookker's web app logs a saved session out on load once it has been idle for
+its `sessionTimeout`, 3 hours in production, before it makes any API call. A
+routine visit does not reset that idle clock, so every session check and every
+release after a quiet spell starts on Bookker's login page. The checker and the
+worker then enter the saved account's email on that page, and Bookker
+re-establishes the session from the same Microsoft sign-in. On 30 November this
+completed without any Microsoft page. They never type a password or act on a
+Microsoft page. If Microsoft asks for anything, the check reports
+`sign_in_required` and sends the renewal email.
+
 Install the guarded booking service and the retry-capable keepalive service
 before switching the keepalive calendar. The keepalive timeout is six minutes.
 Three 45-second visits and two 60-second waits total 255 seconds, leaving

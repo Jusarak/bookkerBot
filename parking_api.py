@@ -308,6 +308,55 @@ def listed_slots(bookings, identity, target):
     return found
 
 
+# Bookker logs a saved session out on load once it has been idle for its
+# sessionTimeout (3 hours in production), before any API call. Its own login
+# page re-establishes the session from the same Microsoft sign-in when only the
+# account email is entered. Microsoft still decides whether to ask for more.
+BOOKKER_WEBAPP = "https://webapp.bookkercorp.com"
+LOGIN_EMAIL = 'app-login input[type="email"][name="email"]:visible'
+RELOGIN_TIMEOUT_MS = 20_000
+
+
+def resume_bookker_login(page, email, capture, *, timeout_ms=RELOGIN_TIMEOUT_MS):
+    """Enter the saved account's email on Bookker's login page and wait for an authenticated call.
+
+    Never types a password or acts on a Microsoft page. Returns True once the app
+    issues an authenticated request.
+    """
+    from bookker_common import same_origin
+
+    if capture.headers or not email or not same_origin(page.url, BOOKKER_WEBAPP):
+        return bool(capture.headers)
+    field = page.locator(LOGIN_EMAIL)
+    try:
+        field.first.wait_for(state="visible", timeout=5_000)
+    except Exception:
+        return False
+    if field.count() != 1:
+        return False
+    field.fill(email)
+    field.press("Enter")
+    waited = 0
+    while not capture.headers and waited < timeout_ms:
+        page.wait_for_timeout(200)
+        waited += 200
+    return bool(capture.headers)
+
+
+def open_signed_in(client, capture, *, timezone_id):
+    """Open the saved session and recover from Bookker's idle logout when it happens."""
+    from bookker_common import saved_account_email
+
+    client.open_with_session(timezone_id=timezone_id)
+    if not capture.headers:
+        import json
+        try:
+            state = json.loads(client.auth_state_path.read_bytes())
+        except (AttributeError, OSError, ValueError):
+            return
+        resume_bookker_login(client.page, saved_account_email(state), capture)
+
+
 def capturing(make_client):
     """Wrap a client so Bookker's own API headers are captured as the page loads."""
     capture = HeaderCapture()

@@ -9,7 +9,8 @@ keeps the first confirmation and cancels the rest.
 
 
 from parking_api import (
-    ApiProblem, ApiSession, batched, capturing, classify, listed_slots, ordered_slots, parking_on,
+    ApiProblem, ApiSession, batched, capturing, classify, listed_slots, open_signed_in, ordered_slots,
+    parking_on,
 )
 from bookker_common import MADRID, write_json
 from parking_schedule import WARMUP, ZONE
@@ -105,7 +106,7 @@ def direct_release(schedule, occurrence, state, clock, make_client, emit, *, dry
     client, capture = capturing(make_client)
     receipt = state / f"{target.isoformat()}.burst-result.json"
     try:
-        client.open_with_session(timezone_id=MADRID)
+        open_signed_in(client, capture, timezone_id=MADRID)
         session = ApiSession(client.page, capture.headers)
         plans = plan_floors(session, schedule)
         # The daily cap counts any parking reservation, so check every floor.
