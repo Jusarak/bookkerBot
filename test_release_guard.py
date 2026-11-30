@@ -174,12 +174,61 @@ class ReleaseGuardTests(unittest.TestCase):
         stdout = io.StringIO()
         with (patch.object(parking_release.subprocess, "run", side_effect=subprocess.TimeoutExpired("show", 1)),
               patch.object(parking_release.WallClock, "now", return_value=release),
+              patch.object(parking_release, "GUARD_WAIT", timedelta(seconds=0.3)),
               patch.object(parking_release, "direct_release") as direct,
               parking_session.session_lock(self.state / "keepalive.lock"),
               contextlib.redirect_stdout(stdout)):
             self.assertEqual(self.invoke_hook("ExecStartPre"), 1)
+            started = time.monotonic()
             self.assertEqual(self.invoke_hook("ExecStart"), 1)
+            self.assertGreaterEqual(time.monotonic() - started, 0.3)
         direct.assert_not_called()
         guard, _, exit_record = map(json.loads, stdout.getvalue().splitlines())
         self.assertEqual((guard["operation"], guard["outcome"]), ("inspect_timer", "failed"))
         self.assertIn("keepalive.lock", exit_record["reason"])
+
+    def run_with_held_lock(self, lock_name, *, hold, now):
+        """Hold one guard lock from another process for `hold` seconds while the worker starts."""
+        self.runtime.mkdir()
+        holder = subprocess.Popen(
+            [sys.executable, "-B", "-c",
+             "import sys, time, parking_session\n"
+             "with parking_session.session_lock(sys.argv[1]):\n"
+             "    print('held', flush=True)\n"
+             "    time.sleep(float(sys.argv[2]))\n",
+             str(self.state / lock_name), str(hold)],
+            stdout=subprocess.PIPE, text=True,
+        )
+        self.addCleanup(holder.communicate, timeout=5)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        stdout = io.StringIO()
+        with (patch.object(parking_release.WallClock, "now", return_value=now),
+              patch.object(parking_release, "GUARD_WAIT", timedelta(seconds=2)),
+              patch.object(parking_release, "direct_release",
+                           return_value=("confirmed", "Synthetic booking outcome.", {})) as direct,
+              contextlib.redirect_stdout(stdout)):
+            code = self.invoke_hook("ExecStart")
+        exit_record = json.loads(stdout.getvalue().splitlines()[-1])
+        return code, exit_record, direct
+
+    def test_briefly_held_guard_locks_are_awaited(self):
+        release = parking_release.PRODUCTION.occurrence(date(2026, 12, 1))
+        for lock_name in ("keepalive.lock", "session.lock"):
+            with self.subTest(lock_name):
+                if self.runtime.exists():
+                    self.runtime.rmdir()
+                code, exit_record, direct = self.run_with_held_lock(lock_name, hold=0.4, now=release.wake)
+                self.assertEqual((code, exit_record["outcome"]), (0, "confirmed"))
+                direct.assert_called_once()
+
+    def test_guard_wait_keeps_the_warm_up_margin(self):
+        release = parking_release.PRODUCTION.occurrence(date(2026, 12, 1))
+        # Past the margin the worker must not wait at all for a held lock.
+        late = release.release - parking_release.GUARD_MARGIN + timedelta(seconds=1)
+        started = time.monotonic()
+        code, exit_record, direct = self.run_with_held_lock("keepalive.lock", hold=3, now=late)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual((code, exit_record["outcome"]), (1, "error"))
+        self.assertIn("keepalive.lock", exit_record["reason"])
+        direct.assert_not_called()

@@ -277,7 +277,11 @@ Only a `PENDING` or `CONFIRMED` Bookings row for the exact resource, floor
 and whole-day interval confirms the desk. The worker reads Bookings after
 any submission, including a lost response. An unsettled submission leaves a
 date-only `*.desk-cs04-13-pending.json` record in the worker state directory.
-A later exact Bookings match clears it on a real run. If it stays uncertain,
+A later exact Bookings match clears it on a real run. A definite answer also
+clears it: HTTP 409 reports `conflict`, and a refusal reports `refused`. Bookker
+refuses with HTTP 200 and a `<code>-<NAME>` message, or with another 4xx
+status other than 408 or 429. A `refused` date makes `reconcile-desks` exit
+nonzero, and a later run may submit again. If it stays uncertain,
 establish the original request's outcome in Bookker before clearing the guard
 to retry. After making or changing a booking for today, start
 `sudo systemctl start bookker-parking-display-refresh.service` to refresh
@@ -344,8 +348,12 @@ catalogue read fails. Display refresh submits zero desk requests.
 ## Today's parking display
 
 The display runs separately from the release worker. Its persistent timer runs
-at 00:05 Europe/Madrid every day, including weekends, and runs on startup if it
-missed a scheduled refresh. The refresh uses the existing saved session and
+at 00:05 and 06:30 Europe/Madrid every day, including weekends, and runs on
+startup if it missed a scheduled refresh. A failed refresh retries every ten
+minutes, up to twelve starts in three hours, so a Bookker or network outage at
+midnight does not leave the page unavailable all day. The 06:30 run picks up a
+session renewed overnight. Once the retries are spent, start the refresh by hand
+after fixing the cause; `sudo systemctl reset-failed` clears the start limit. The refresh uses the existing saved session and
 reads today's Bookings for NEWTON / Parking Torres Quevedo and NEWTON / Parking
 Superficie C, including `PENDING` reservations.
 
@@ -788,8 +796,11 @@ termination two seconds before the manager kills the control group. The
 runtime directory fences out new visits through release cleanup. The worker
 holds the keepalive lock and the session-write lock while it warms up and
 books. Phone renewal can install a verified session once the write lock is
-free, within its existing deadline. If a surviving process holds either lock,
-the worker reports a guard error and exits before opening its browser. The
+free, within its existing deadline. If another process holds either lock, the
+worker waits for it for up to 30 seconds, and never past 15 seconds before
+release. A surviving keepalive check yields at its next checkpoint, and a phone
+renewal holds the write lock only while saving. If the lock is still held, the
+worker reports a guard error and exits before opening its browser. The
 stop hook restores prior timer activity on success or failure. These hooks
 preserve timer enablement.
 

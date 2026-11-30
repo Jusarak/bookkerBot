@@ -1,11 +1,12 @@
 """Reconcile the one desk associated with the parking worker."""
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from urllib.parse import urlencode
 
 from bookker_common import write_json
-from parking_api import ACCESS_PATH, FLOOR_RESOURCES, ApiProblem, CONFIRMED
+from parking_api import ACCESS_PATH, FLOOR_RESOURCES, ApiProblem, CONFIRMED, message_code
 from parking_schedule import ZONE
 
 BUILDING = "NEWTON"
@@ -43,10 +44,15 @@ class DeskDay:
         return any(row.get("id") == self.resource_id for row in free)
 
     def create(self, api):
-        api.call(CREATE_PATH, method="POST", body=[{
+        """Post the whole-day booking and return Bookker's refusal code, or "" when it reported none.
+
+        Bookker refuses with HTTP 200 and "<code>-<NAME>" in a message field.
+        """
+        answer = api.call(CREATE_PATH, method="POST", body=[{
             "startDate": self.start, "endDate": self.end,
             "resource": {"id": self.resource_id}, "allDayBooking": True,
         }])
+        return message_code(json.dumps(answer)) if isinstance(answer, dict) else ""
 
 
 def catalogue_rows(data, key):
@@ -173,18 +179,21 @@ def reconcile(api, rows, day, state, parking_floors, *, today, submit):
 
     # A timeout, crash or delayed Bookings update must not cause another create.
     write_json(pending, {"date": day.isoformat()}, exclusive=True)
-    conflict = False
+    conflict = refused = False
     try:
-        offer.create(api)
+        refused = bool(offer.create(api))
     except ApiProblem as error:
         conflict = error.status == 409
+        # Any other 4xx answer except a timeout or rate limit means Bookker did not take it.
+        refused = error.status is not None and 400 <= error.status < 500 and error.status not in (408, 409, 429)
     except Exception:
         pass  # The request may have reached Bookker.
     try:
         booked = exact_booking(api.bookings(day, day), offer)
-        if booked or conflict:
+        if booked or conflict or refused:
+            # A definite answer settles the guard, so a later run may try again.
             pending.unlink(missing_ok=True)
-            return ("booked" if booked else "conflict"), 1
+            return ("booked" if booked else "conflict" if conflict else "refused"), 1
     except Exception:
         pass  # Keep the pending record when readback or local settlement fails.
     return "uncertain", 1

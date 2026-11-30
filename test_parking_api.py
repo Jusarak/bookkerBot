@@ -328,6 +328,11 @@ class DirectReleaseTests(unittest.TestCase):
         self.desk_submissions.append((DESK_RESOURCE, day, start, end))
         if self.desk_mode == "http_conflict":
             return {"status": 409, "json": {}}
+        if self.desk_mode == "refused_200":
+            # Bookker refuses with HTTP 200 and its code in the message.
+            return {"status": 200, "json": {"message": "4040-INVALID_BOOKING_DATE"}}
+        if self.desk_mode == "refused_400":
+            return {"status": 400, "json": None, "text": "bad request"}
         if self.desk_mode not in {"lost_unlisted", "accepted_unlisted"}:
             self.existing.append(desk_row(day))
         if self.desk_mode.startswith("lost"):
@@ -655,6 +660,27 @@ class DirectReleaseTests(unittest.TestCase):
         self.assertFalse(pending.exists())
         self.assertEqual(self.existing[0], parking[0])
         self.assertEqual((len(self.desk_submissions), self.creates, self.cancelled), (1, [], []))
+
+    def test_refused_desk_clears_its_guard_and_a_later_run_submits_again(self):
+        pending = self.state / f"{self.target}.desk-cs04-13-pending.json"
+        for mode in ("refused_200", "refused_400"):
+            with self.subTest(mode):
+                self.existing = self.rows({"sc-08"})
+                self.desk_submissions.clear()
+                self.desk_mode = mode
+                _, lines = self.run_entry()
+                self.assertEqual(self.desk_outcome(lines), [("refused", 1)])
+                self.assertFalse(pending.exists())
+                code, lines = self.run_entry("--to-date", str(self.target), "--confirm",
+                                             command="reconcile-desks")
+                self.assertEqual((code, self.desk_outcome(lines)), (1, [("refused", 1)]))
+                self.desk_mode = "available"
+                code, lines = self.run_entry("--to-date", str(self.target), "--confirm",
+                                             command="reconcile-desks")
+                self.assertEqual((code, self.desk_outcome(lines)), (0, [("booked", 1)]))
+                self.assertEqual(len(self.desk_submissions), 3)
+                self.assertFalse(pending.exists())
+                self.assertEqual((self.creates, self.cancelled), ([], []))
 
     def test_operator_chosen_release_and_existing_dates_use_the_parking_date(self):
         self.occurrence = Schedule(time(7), (5,), "NEWTON", "Parking Superficie C").occurrence(date(2026, 12, 5))

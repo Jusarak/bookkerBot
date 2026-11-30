@@ -26,6 +26,10 @@ from parking_session import RELEASE_RUNTIME, session_lock
 
 KEEPALIVE_TIMER = "bookker-keepalive.timer"
 KEEPALIVE_SERVICE = "bookker-keepalive.service"
+# Warm-up takes under four seconds, so a guard lock may hold the worker until
+# GUARD_MARGIN before release, and never longer than GUARD_WAIT.
+GUARD_WAIT = timedelta(seconds=30)
+GUARD_MARGIN = timedelta(seconds=15)
 
 
 class WallClock:
@@ -126,8 +130,14 @@ def run_release(schedule, clock, state, make_client, emit, *, dry_run, keep_dupl
                 return "competing", {}
             session = state / "session.json"
             if guard_keepalive:
+                # The start hook normally stops keepalive first. If it could not, a
+                # surviving check yields at its next checkpoint, and a phone renewal
+                # holds the write lock only to save. Wait for either, but keep the
+                # warm-up margin, then refuse to open a competing browser.
+                latest = occurrence.release - GUARD_MARGIN
                 for lock_path in (state / "keepalive.lock", session.with_suffix(".lock")):
-                    if not locks.enter_context(session_lock(lock_path, nonblocking=True)):
+                    wait = max(0.0, min(GUARD_WAIT.total_seconds(), (latest - clock.now()).total_seconds()))
+                    if not locks.enter_context(session_lock(lock_path, nonblocking=True, timeout=wait)):
                         window.note("exit", outcome="error", reason=f"Release guard could not take {lock_path.name}.")
                         return "error", {}
             generation = session_generation(session)
@@ -227,7 +237,7 @@ def reconcile_parked_desks(schedule, state, first, last, clock, *, submit, emit=
                     outcome, submissions = "competing", 0
                 emit({"event": "desk_reconciliation", "target_date": day.isoformat(),
                       "outcome": outcome, "submissions": submissions})
-                failed |= outcome in {"uncertain", "competing"}
+                failed |= outcome in {"uncertain", "competing", "refused"}
         return int(failed)
 
     try:

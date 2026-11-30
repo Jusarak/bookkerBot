@@ -5,6 +5,7 @@ import asyncio
 import fcntl
 import json
 import os
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,19 +19,28 @@ VISIT_TIMEOUT = 45
 RETRY_DELAY = 60
 MAX_ATTEMPTS = 3
 RELEASE_RUNTIME = Path("/run/bookker-release")
+LOCK_POLL = 0.1
 
 
 @contextmanager
-def session_lock(path, *, nonblocking=False):
+def session_lock(path, *, nonblocking=False, timeout=0.0):
+    """Take an exclusive lock. With nonblocking, retry for up to timeout seconds, then yield False."""
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     with os.fdopen(fd, "r+") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
-        except BlockingIOError:
-            if not nonblocking:
-                raise
-            yield False
-            return
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+            except BlockingIOError:
+                if not nonblocking:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(LOCK_POLL, remaining))
+                    continue
+                yield False
+                return
+            break
         yield True
 
 
