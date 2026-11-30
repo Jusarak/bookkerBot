@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from parking_booking import write_json
+from bookker_common import write_json
 from parking_notify import RenewalMail, alert_expiry, session_generation
 from parking_schedule import PRODUCTION
 from parking_viewer import SignInRequired, validate_session

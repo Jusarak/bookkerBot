@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import parking_api
 import parking_renewal
 import parking_release
 import test_parking_api
@@ -25,6 +26,10 @@ ORIGIN = "https://fixture.tailnet.ts.net:8765"
 BOOKKER = "https://bookker.example.test/"
 GOOD = {"cookies": [], "origins": [{"origin": BOOKKER, "localStorage": [{"name": "fixture", "value": "valid"}]}]}
 BAD = {"cookies": [], "origins": []}
+# The headers Bookker's app adds to every API call; a session that can still
+# make one is authenticated, which is what validate_session checks.
+API_HEADERS = {"app-version": "1.0", "user-access-token": "fixture-token",
+               "user-language": "en-GB", "x-csrf-token": "fixture-csrf"}
 ENV = {
     "BOOKKER_TAILSCALE_LOGIN": IDENTITY,
     "BOOKKER_RENEWAL_URL": ORIGIN + "/",
@@ -90,17 +95,11 @@ class FakePlaywright:
                                   storage_state=AsyncMock(side_effect=lambda **_: GOOD if self.signed_in else BAD),
                                   close=AsyncMock())
         self.signed_in = False
-        self.verified_page = Mock(url=BOOKKER)
-        self.verified_link = self.verified_page.get_by_role.return_value.or_.return_value.filter.return_value.first
-        self.verified_link.click = AsyncMock()
-        rendered_view = self.verified_page.locator.return_value.or_.return_value.filter.return_value
-        self.verified_records = rendered_view.locator.return_value.or_.return_value.filter.return_value.first
-        self.verified_records.wait_for = AsyncMock()
-        self.verified_page.locator.return_value.or_.return_value.filter.return_value.or_.return_value.count = (
-            AsyncMock(return_value=0)
-        )
-        self.verified_page.goto = AsyncMock()
+        self.valid = False
+        self.verified_page = Mock(url=BOOKKER, goto=AsyncMock(), wait_for_timeout=AsyncMock(),
+                                  evaluate=AsyncMock(side_effect=self.api_call))
         self.fresh = Mock(new_page=AsyncMock(return_value=self.verified_page), close=AsyncMock(),
+                          on=self.watch_requests,
                           storage_state=AsyncMock(side_effect=lambda **_: self.sessions[-1]))
         self.login_browser = Mock(new_context=AsyncMock(return_value=self.login_context), close=AsyncMock())
         self.validation_browser = Mock(new_context=AsyncMock(side_effect=self.fresh_context), close=AsyncMock())
@@ -115,8 +114,19 @@ class FakePlaywright:
 
     async def fresh_context(self, *, storage_state, **kwargs):
         self.sessions.append(storage_state)
-        self.verified_page.url = BOOKKER if storage_state == GOOD else "https://idp.example.test/sign-in"
+        self.valid = storage_state == GOOD
         return self.fresh
+
+    def watch_requests(self, event, handler):
+        assert event == "request"
+        if self.valid:
+            handler(SimpleNamespace(url=parking_api.API_ORIGIN + "/api/v1/users/me",
+                                    headers=dict(API_HEADERS)))
+
+    async def api_call(self, script, arg):
+        assert arg["headers"]["user-access-token"] == "fixture-token"
+        assert arg["path"].startswith("/api/v2/user/bookings")
+        return {"status": 200, "json": {"userIsOrganizer": []}}
 
     def driver(self):
         manager = AsyncMock()
@@ -324,10 +334,10 @@ class MobileEntryPointTests(unittest.TestCase):
         fake = FakePlaywright()
         fake.signed_in = True
 
-        async def wait_for_records(**kwargs):
+        async def slow_probe(*args, **kwargs):
             await asyncio.sleep(30)
 
-        fake.verified_records.wait_for.side_effect = wait_for_records
+        fake.verified_page.evaluate.side_effect = slow_probe
 
         def scenario():
             self.request("POST", "/start")
@@ -383,8 +393,7 @@ class MobileEntryPointTests(unittest.TestCase):
         fake.login.touchscreen.tap.assert_awaited_once_with(12, 34)
         fake.login_context.storage_state.assert_awaited_once_with(indexed_db=True)
         fake.fresh.close.assert_awaited_once()
-        fake.verified_link.click.assert_awaited_once()
-        fake.verified_records.wait_for.assert_awaited_once()
+        fake.verified_page.evaluate.assert_awaited_once()
         fake.validation_browser.close.assert_awaited_once()
         fake.login_browser.close.assert_awaited_once()
         self.assertEqual(fake.sessions, [GOOD])

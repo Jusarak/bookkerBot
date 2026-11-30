@@ -11,7 +11,7 @@ import tempfile
 import warnings
 from pathlib import Path
 
-from parking_booking import same_origin
+from bookker_common import same_origin
 
 
 BOOKKER = "https://webapp.bookkercorp.com"

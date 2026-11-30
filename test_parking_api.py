@@ -463,3 +463,76 @@ class DirectReleaseTests(unittest.TestCase):
         burst = next(line for line in self.lines if line["event"] == "burst_dispatch")
         self.assertGreaterEqual(opened["offset_ms"], 0)
         self.assertGreaterEqual(burst["offset_ms"], opened["offset_ms"])
+
+
+class OperatorCommandTests(unittest.TestCase):
+    """The by-hand commands that replaced the results-list CLI."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(work.cleanup)
+        self.state = Path(work.name)
+        self.session = self.state / "session.json"
+        self.session.write_text('{"synthetic": true}')
+        self.headers = {"app-version": "1.2.3", "user-access-token": "secret-token",
+                        "user-language": "en-GB", "x-csrf-token": "secret-csrf"}
+        self.deleted = []
+        self.delete_fails = False
+        self.target = date(2026, 12, 15)
+        self.listed = {"sc-08"}
+        self.existing = []
+        self.creates = []
+        self.expired = False
+
+    def rows(self, slots):
+        start = identity().window(self.target)[0]
+        return [{"id": f"booking-{slot}", "startDate": start,
+                 "endDate": identity().window(self.target)[1], "status": "PENDING",
+                 "resource": {"id": slot, "name": f"PK  PKC/{slot[-2:]}",
+                              "floor": {"id": FLOORS["Parking Superficie C"]}}} for slot in sorted(slots)]
+
+    def fetch(self, arg):
+        self.assertEqual(arg["headers"]["user-access-token"], "secret-token")
+        if arg["path"].startswith("/api/v2/user/bookings"):
+            return {"status": 200, "json": {"userIsOrganizer": self.rows(self.listed)}}
+        if arg["method"] == "DELETE" and arg["path"].startswith("/api/v2/bookings/"):
+            if self.delete_fails:
+                return {"status": 500, "json": None, "text": "boom"}
+            self.deleted.append(arg["path"].rsplit("/", 1)[1])
+            return {"status": 204, "json": {}}
+        raise AssertionError(f"unexpected call {arg['method']} {arg['path']}")
+
+    def run_cli(self, *args):
+        stdout = io.StringIO()
+        client = FakeClient(self)
+        with (patch.object(parking_release, "make_bookker_client", return_value=client),
+              contextlib.redirect_stdout(stdout)):
+            code = parking_release.main([*args, "--state-dir", str(self.state)])
+        if client.context is not None:
+            self.assertTrue(client.closed, "a command that opens a browser must close it")
+        self.opened = client.context is not None
+        lines = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        return code, lines
+
+    def test_bookings_lists_each_reservation_with_its_id(self):
+        self.listed = {"sc-08", "sc-09"}
+        code, lines = self.run_cli("bookings", "--from-date", "2026-12-15", "--to-date", "2026-12-15")
+        self.assertEqual(code, 0)
+        self.assertEqual([line["booking"] for line in lines], ["booking-sc-08", "booking-sc-09"])
+        self.assertEqual(lines[0]["space"], "PK  PKC/08")
+        self.assertEqual((lines[0]["date"], lines[0]["from"], lines[0]["to"]), ("2026-12-15", "07:00", "23:00"))
+
+    def test_cancel_previews_before_it_deletes(self):
+        code, lines = self.run_cli("cancel", "--booking", "booking-sc-08")
+        self.assertEqual((code, lines[-1]["outcome"]), (0, "preview"))
+        self.assertEqual(self.deleted, [])
+        self.assertFalse(self.opened, "a preview must not even open Bookker")
+        code, lines = self.run_cli("cancel", "--booking", "booking-sc-08", "--confirm")
+        self.assertEqual((code, lines[-1]["outcome"]), (0, "cancelled"))
+        self.assertEqual(self.deleted, ["booking-sc-08"])
+
+    def test_a_refused_delete_fails_the_command(self):
+        self.delete_fails = True
+        code, lines = self.run_cli("cancel", "--booking", "booking-sc-08", "--confirm")
+        self.assertEqual((code, lines[-1]["outcome"]), (1, "unknown"))
+        self.assertEqual(self.deleted, [])

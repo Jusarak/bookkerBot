@@ -12,7 +12,7 @@ cancels the rest through the existing cancellation flow.
 from parking_api import (
     ApiProblem, ApiSession, batched, capturing, classify, listed_slots, ordered_slots, parking_on,
 )
-from parking_booking import MADRID, write_json
+from bookker_common import MADRID, write_json
 from parking_schedule import WARMUP, ZONE
 
 DISPATCH_CAP_MS = 5000

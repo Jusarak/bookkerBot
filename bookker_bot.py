@@ -1,12 +1,8 @@
 # bookker_bot.py  — Edge-first Playwright helper for Bookker
 from __future__ import annotations
 import os
-from datetime import date
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Optional
-
-from parking_booking import book_parking, superficie_request
-from parking_cancellation import cancel_parking
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from playwright.sync_api import Browser, BrowserContext, Page
@@ -16,7 +12,6 @@ class BookkerClient:
     Edge-first client:
       - save_session(): headful login (incl. 2FA) → saves auth_state.json
       - open_with_session(): reuse saved session (no 2FA while valid)
-      - book()/cancel(): UI helpers, preview unless confirm_click=True
     """
 
     def __init__(
@@ -214,30 +209,3 @@ class BookkerClient:
         self.page.wait_for_load_state("networkidle")
         self.page.wait_for_timeout(wait_ms)
         return get_latest()
-
-    # ---------- booking (UI; dry-run unless confirm_click=True) ----------
-
-    def book(
-        self,
-        spot_name: Optional[str] = None,
-        spot_id: Optional[str] = None,
-        confirm_click: bool = False,
-        *,
-        building: Optional[str] = None,
-        floor: Optional[str] = None,
-        from_date: Optional[date] = None,
-        on_date: Optional[date] = None,
-        whole_day: bool = False,
-        submission_state: Optional[Path] = None,
-        result_file: Optional[Path] = None,
-    ) -> Dict[str, Any]:
-        result = book_parking(
-            self, building=building, floor=floor, from_date=from_date, on_date=on_date,
-            whole_day=whole_day, spot_name=spot_name, spot_id=spot_id,
-            confirm_click=confirm_click, submission_state=submission_state,
-            result_file=result_file,
-        )
-        return {**superficie_request(on_date, building, floor), **result}
-
-    def cancel(self, *, target, confirm, state, show_preview):
-        return cancel_parking(self, target=target, confirm=confirm, state=state, show_preview=show_preview)

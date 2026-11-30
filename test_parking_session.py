@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import parking_session
-from parking_booking import write_json
+from bookker_common import write_json
 from parking_notify import session_generation
 from parking_renewal import MobileServer
 from parking_viewer import SignInIncomplete, SignInRequired

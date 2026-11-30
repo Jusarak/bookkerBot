@@ -189,7 +189,8 @@ deletes the rest with `DELETE /api/v2/bookings/{id}`, the same call the app's
 own cancel button makes. `duplicates_observed` names the reservation kept and
 those being deleted, and one `duplicate_released` line follows each. A duplicate
 it cannot confirm as deleted appears as `duplicates_pending` on the exit line
-and fails the oneshot, so remove it by hand with `run_bookker.py cancel`. Use
+and fails the oneshot, so remove it by hand with
+`parking_release.py cancel --booking <id> --confirm`. Use
 `--keep-duplicates` to leave every accepted reservation in place.
 
 Each run writes `<target>.burst-result.json` beside the intent, mode `0600`,
@@ -207,8 +208,9 @@ line lists `floors_tried` and the `floor` the kept reservation sits on.
 There is no results-list fallback. Driving the visible form takes a search, a
 loading wait, a list render, a row click and a review step, which cannot win a
 contested release, so keeping it as a fallback would keep something that does
-not do the job. If Bookker ever changes its API, book by hand with
-`run_bookker.py book` while the calls are brought back into line.
+not do the job. If Bookker ever changes its API, `parking_release.py bookings`
+and `cancel` still work against whatever answers, and the removed path is in the
+git history up to `02b69e2`.
 
 ## Schedule and settings
 
@@ -291,8 +293,8 @@ The services default to bundled Chromium and the Bookker web application. If
 you need a different browser channel or Bookker base URL, use matching
 `PLAYWRIGHT_CHANNEL` and `BOOKKER_URL` values in both service environment files.
 Use the Bookker origin reached after signing in. The existing CLI's
-`save-session` can capture an initial session through ordinary sign-in and MFA
-on a machine with a display. Move that state through a private channel and
+`parking_release.py save-session` can capture an initial session through
+ordinary sign-in and MFA on a machine with a display. Move that state through a private channel and
 install it under `/var/lib/bookker-parking/session.json` with mode `0600`, or
 create the initial session using the phone flow below.
 
@@ -308,7 +310,7 @@ Check that the deployed Bookker UI shows and clears an availability loading
 indicator on the Search button or inside `app-resources`. If the worker cannot
 observe that sequence after activating Search, it exits before selecting
 inventory.
-For an arbitrary offered date, use the existing `run_bookker.py book` preview.
+To see what the account already holds, use `parking_release.py bookings`.
 
 ```sh
 sudo -u marcos .venv/bin/python -B parking_release.py run --dry-run
@@ -513,23 +515,18 @@ the `confirmed` requests, the one `kept`, the `released` duplicates and the
 the host: it was 11.8 ms for a batch of seven in the live run, and a much larger
 spread means the host was starved at the release instant. Subtract the planned
 wake offset of −60000 ms from the `wake` offset to measure worker startup
-delay. Subtract `submit_dispatch` from
-`confirmation_observed` to measure the elapsed time to local verification,
-including Bookker and UI/readback latency. The remote confirmation time and
-availability of any particular space depend on Bookker.
+delay, and compare `burst_dispatch` with `burst_returned` for Bookker's own
+answer time. Which slot any particular request wins depends on Bookker.
 
-The worker caps browser waits by the remaining release window before submission.
-A cutoff before any click reports `missed`. If Bookker offers a separate
-confirmation after the first click, the worker waits for its verified control
-to become enabled within the same release window. Once any click could have
-reached Bookker, the worker gives the Bookings readback a separate 20-second
-budget, including when the release window has closed.
+A cutoff before the first request reports `missed`. The per-request abort ceiling
+is two seconds, so a request that never answers cannot hold up the next batch,
+and anything it may have created is still found by the readback.
 
-For `uncertain`, keep the date-keyed intent and sidecars under
-`/var/lib/bookker-parking/` and check that target in Bookings. A repeated trigger
-within its release window reloads Bookings to reconcile the saved selection. The
-worker exits `uncertain` when the readback is inconclusive and retains the same
-intent for review. `error` and `uncertain` produce a failed oneshot result.
+For `uncertain`, keep `<target>.burst.json` and `<target>.burst-result.json`
+under `/var/lib/bookker-parking/` and check that target with
+`parking_release.py bookings`. The worker exits `uncertain` when Bookker accepted
+a request but does not list the reservation, and keeps both files for review.
+`error` and `uncertain` produce a failed oneshot result.
 If Bookker asks for sign-in during readback, the worker also logs
 `expiry_alert` and uses the normal one-alert-per-session policy.
 
@@ -621,7 +618,7 @@ Read the result afterwards and check the kept reservation in Bookker. Read
 `<target>.burst-result.json` holds the per-request detail including the slot
 names and Bookker's answer for anything refused. Add `--keep-duplicates`
 instead if you would rather inspect every accepted reservation and remove the
-extras yourself with `run_bookker.py cancel`.
+extras yourself with `parking_release.py cancel --booking <id> --confirm`.
 
 ```sh
 journalctl --user -u bookker-livetest.service -n 200 --no-pager -o cat
@@ -660,48 +657,24 @@ sudo nft delete table inet bookker_renewal
 ```
 
 Keep `/var/lib/bookker-parking/` private so a later install can reconcile old
-intents and pick up the existing session. Use the existing CLI cancellation
-workflow for a separately authorized cancellation in Bookker.
+intents and pick up the existing session. Use `parking_release.py bookings` and
+`cancel --booking <id> --confirm` for a separately authorized cancellation.
 
 ## Offline evidence
 
 ```sh
-make offline-parking-tests offline-release-tests offline-renewal-tests offline-release-trace
+make offline-tests offline-release-trace
 python3 -B parking_release.py timer --example
-python3 -B parking_release.py live-test --plan --at 2026-12-05T00:00:30 \
-  --building NEWTON --floor 'Parking Torres Quevedo' --state-dir /var/lib/bookker-parking
+python3 -B parking_release.py live-test --plan --at 2026-12-05T07:00:00 \
+  --building NEWTON --floor 'Parking Superficie C' \
+  --fallback-floor 'Parking Torres Quevedo' --state-dir /var/lib/bookker-parking
 systemd-analyze calendar --base-time='2026-11-22 22:00:00 UTC' \
   'Wed,Sun *-*-* 23:59:30 Europe/Madrid'
 ```
 
-The example schedules Monday and Thursday at 00:00:30 Madrid. The calendar's
-next wake in this example is Sunday 2026-11-22 at 23:59:30 CET
-(22:59:30 UTC), for Monday's release and a target of 2026-11-30. The fixture
-runs `parking_release.py run` with a synthetic clock and one browser context.
-The production date, shift, search and review methods wait for fixture
-controls. Warm-up finished at −57000 ms. The exact-date action ran at 0 ms,
-fresh search at +18 ms, and submission at +60 ms, the instant the fixture
-enabled the verified control. Confirmation from reloaded Bookings and worker
-exit followed at +80 ms. The fixture rejects any post-release network-idle
-wait and checks that the intent exists at the click. The offsets are synthetic
-and exclude real Playwright, disk and network overhead. Use journal offsets
-to measure the host after deployment.
-
-In the delayed search fixture, Bookker recreates the cached rows with identical
-contents while the fresh search is in flight. The worker uses the warmed browser
-to wait for the loading cycle triggered by Search for the verified date,
-location and shifts. The fixture returns fresh inventory 150 ms after Search.
-Submission follows at +175 ms, when the verified form becomes ready. A cached
-empty message also stays gated until search completion. Reloaded Bookings
-confirms the saved 07:00–23:00 selection when the record lists 07:00–14:00 and
-14:00–23:00 separately.
-
-A search dispatched 40 ms before cutoff exits as `missed` at cutoff without
-an intent. A separate confirmation fixture dispatches at +70 ms, 10 ms after
-the first click, when its control becomes enabled. The durable final
-confirmation claim exists at the click. The expiry-on-readback fixture keeps
-the intent and returns `uncertain` with a failing exit status, sending one
-synthetic alert across two attempts.
+The example policy schedules Monday and Thursday at 00:00:30 Madrid. The
+calendar's next wake in that example is Sunday 2026-11-22 at 23:59:30 CET
+(22:59:30 UTC), for Monday's release and a target of 2026-11-30.
 
 `test_parking_api` covers the direct path offline with a synthetic Bookker: the
 whole-day window reproduces the exact millisecond pair Bookker's own web app
@@ -713,9 +686,14 @@ then list stays `unknown`; the `rangeEndDate` exclusivity is asserted on every
 readback. Orchestration cases cover ten requests posted in one turn with four
 accepted and three deleted, an existing reservation stopping the run before any
 post, every request refused by quota, a failed deletion reporting
-`duplicates_pending`, `--keep-duplicates`, a dry run that reads availability and
-posts nothing, and a wake outside the window. The fixture also asserts the
-journal never contains the access token, the CSRF token or a space name.
+`duplicates_pending`, `--keep-duplicates`, a dry run that reads availability on
+every floor and posts nothing, and a wake outside the window. Two cases cover
+the floor fallback: a full floor falling through to the next one, and a won slot
+never reaching it. Three more drive the real `run` entry point for an expired
+session, a kept reservation and a second worker standing down on the same target
+date, and three cover the `bookings` and `cancel` commands, including that a
+preview never opens Bookker. The fixture asserts the journal never contains the
+access token, the CSRF token or a space name.
 
 Live findings from 2026-11-30 on this account, which fixtures cannot show.
 Warm-up resolved all 28 slots and every identifier in under four seconds, and
@@ -733,7 +711,10 @@ The phone fixture runs the renewal entry point, dispatches HTTP requests
 through the production handler and substitutes a local identity provider and
 synthetic browser contexts. It verifies link previews, identity checks on the
 viewer, cancellation, timeout, invalid candidates, mode-`0600` replacement,
-viewer substitution and browser cleanup. The scheduled entry point sends a
+viewer substitution and browser cleanup. The candidate session is validated by
+the API call the app itself makes rather than by a rendered view: a state that
+can still authenticate one is good, a state that cannot is sent back for
+sign-in. The scheduled entry point sends a
 synthetic Gmail message once per expired state, suppresses the second alert,
 and picks up the newly installed state on its next run. Real relay delivery,
 Android MFA, host activation and live Bookker submission are operator checks.

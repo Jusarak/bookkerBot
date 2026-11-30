@@ -4,15 +4,16 @@ import asyncio
 import os
 import re
 from contextlib import AsyncExitStack
+from datetime import datetime, timedelta
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
+from bookker_common import MADRID
 from bookker_signin import autofill
-from parking_booking import (
-    BOOKING_LIST_ROWS, MADRID, NO_BOOKINGS, is_sign_in_route, navigation_links,
-    same_origin, sign_in_controls, visible,
-)
+from parking_api import API_ORIGIN, BOOKINGS_PATH, FETCH_JSON, FORWARDED, HeaderCapture
 
 WIDTH, HEIGHT = 420, 690
+PROBE_ATTEMPTS, PROBE_INTERVAL_MS = 25, 200
 KEYS = {"Backspace", "Enter", "Tab"}
 PRIVATE_FIELDS = ('input:not([type]), input:is([type=email], [type=password], [type=text], '
                   '[autocomplete=username], [autocomplete=current-password]), textarea, [contenteditable=true]')
@@ -132,30 +133,36 @@ class BrowserViewer:
 
 
 async def validate_session(base_url, state):
-    """Open authenticated Bookings and return the state issued during that visit."""
+    """Confirm the candidate session reaches Bookker's API and return the state it issues.
+
+    The app adds its own access and CSRF headers to every API call, so a session
+    that can still make one is authenticated. That is a stronger check than any
+    rendered view, and it is the same call the booking worker depends on.
+    """
     async with AsyncExitStack() as stack:
         browser = await launch_browser(stack)
         context = await browser.new_context(storage_state=state, timezone_id=MADRID, accept_downloads=False)
         stack.push_async_callback(context.close)
+        capture = HeaderCapture()
+        context.on("request", capture.seen)
         page = await context.new_page()
         await page.goto(base_url, wait_until="domcontentloaded", timeout=15_000)
-        if not await authenticated(page, base_url):
+        for _ in range(PROBE_ATTEMPTS):
+            if capture.headers:
+                break
+            await page.wait_for_timeout(PROBE_INTERVAL_MS)
+        if not capture.headers:
+            # Signed out: the app never issued a call it could authenticate.
             raise SignInRequired
-        link, route = navigation_links(page, "Bookings")
-        view = visible(page.locator("app-bookings").or_(page.get_by_role("main")))
-        records = visible(view.locator(BOOKING_LIST_ROWS).or_(view.get_by_text(NO_BOOKINGS)))
-        try:
-            await visible(link.or_(route)).first.click(timeout=5000)
-            await records.first.wait_for(timeout=5000)
-        except Exception:
-            if not await authenticated(page, base_url):
-                raise SignInRequired from None
-            raise SignInIncomplete from None
-        if not await authenticated(page, base_url):
+        today = datetime.now(ZoneInfo(MADRID)).date()
+        answer = await page.evaluate(FETCH_JSON, {
+            "origin": API_ORIGIN, "method": "GET", "timeout_ms": 10_000, "body": None,
+            "path": BOOKINGS_PATH.format(start=today, end=today + timedelta(days=1)),
+            "headers": {name: value for name, value in capture.headers.items()
+                        if name in FORWARDED or name == "accept"},
+        })
+        if answer["status"] in (401, 403):
             raise SignInRequired
+        if answer["status"] != 200 or answer.get("json") is None:
+            raise SignInIncomplete
         return await context.storage_state(indexed_db=True)
-
-
-async def authenticated(page, base_url):
-    return (same_origin(page.url, base_url) and not is_sign_in_route(page.url)
-            and not await sign_in_controls(page).count())

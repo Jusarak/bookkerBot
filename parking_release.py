@@ -6,10 +6,12 @@ import json
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from bookker_bot import BookkerClient
+from bookker_common import MADRID
+from parking_api import ApiSession, capturing, parking_on
 from parking_fanout import ReleaseWindow, direct_release
 from parking_notify import RenewalMail, alert_expiry, session_generation
 from parking_schedule import (
@@ -86,9 +88,51 @@ def make_bookker_client(session):
                          auth_state_path=session, channel=os.environ.get("PLAYWRIGHT_CHANNEL") or None)
 
 
+def with_session(session, work):
+    """Open the saved session, hand an ApiSession to `work`, and always close up."""
+    client, capture = capturing(lambda: make_bookker_client(session))
+    try:
+        client.open_with_session(timezone_id=MADRID)
+        return work(ApiSession(client.page, capture.headers))
+    finally:
+        client.close()
+
+
+def show_bookings(session, first, last):
+    def work(api):
+        for booking in api.bookings(first, last):
+            start = datetime.fromtimestamp(booking["startDate"] / 1000, ZONE)
+            end = datetime.fromtimestamp(booking["endDate"] / 1000, ZONE)
+            resource = booking.get("resource") or {}
+            journal({"event": "booking", "booking": booking.get("id"), "status": booking.get("status"),
+                     "date": start.date().isoformat(), "from": f"{start:%H:%M}", "to": f"{end:%H:%M}",
+                     "space": resource.get("name"), "floor": (resource.get("floor") or {}).get("id")})
+    return with_session(session, work)
+
+
+def cancel_booking(session, booking, *, confirm):
+    if not confirm:
+        journal({"event": "cancel", "booking": booking, "outcome": "preview",
+                 "reason": "Rerun with --confirm to delete this reservation."})
+        return 0
+    gone = with_session(session, lambda api: api.cancel(booking))
+    journal({"event": "cancel", "booking": booking, "outcome": "cancelled" if gone else "unknown"})
+    return int(not gone)
+
+
 def exit_code(status, detail):
     # A reservation the operator still has to cancel also fails the oneshot.
     return int(status in {"error", "uncertain"} or bool(detail.get("duplicates_pending")))
+
+
+def iso_date(value):
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("use YYYY-MM-DD")
+    if parsed.isoformat() != value:
+        raise argparse.ArgumentTypeError("use YYYY-MM-DD")
+    return parsed
 
 
 def madrid_moment(value):
@@ -135,6 +179,18 @@ def main(argv=None):
     live.add_argument("--keep-duplicates", action="store_true",
                       help="Leave every accepted reservation in place for inspection")
     live.add_argument("--plan", action="store_true", help="Print the wake, release and target instants and exit")
+    bookings = commands.add_parser("bookings", help="List the account's reservations")
+    bookings.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"))
+    bookings.add_argument("--from-date", type=iso_date, metavar="YYYY-MM-DD",
+                          help="First local date to list. Defaults to today.")
+    bookings.add_argument("--to-date", type=iso_date, metavar="YYYY-MM-DD",
+                          help="Last local date to list, inclusive. Defaults to four weeks out.")
+    cancel = commands.add_parser("cancel", help="Delete one reservation by its id")
+    cancel.add_argument("--booking", required=True, help="Reservation id, as `bookings` prints it")
+    cancel.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"))
+    cancel.add_argument("--confirm", action="store_true", help="Delete it. Without this the command only previews.")
+    save = commands.add_parser("save-session", help="Sign in with a visible browser and save the session")
+    save.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"))
     timer = commands.add_parser("timer", help="Render a systemd calendar timer")
     timer.add_argument("--example", action="store_true", help="Render a sample timer for offline inspection")
     commands.add_parser("notification-test", help="Send a test email without opening Bookker")
@@ -145,6 +201,17 @@ def main(argv=None):
             print(render_timer(EXAMPLE if args.example else PRODUCTION), end="")
         except ValueError as error:
             parser.error(str(error))
+        return 0
+    if args.command == "bookings":
+        first = args.from_date or datetime.now(ZONE).date()
+        show_bookings(args.state_dir / "session.json", first, args.to_date or first + timedelta(days=28))
+        return 0
+    if args.command == "cancel":
+        return cancel_booking(args.state_dir / "session.json", args.booking, confirm=args.confirm)
+    if args.command == "save-session":
+        client = make_bookker_client(args.state_dir / "session.json")
+        client.headless = False
+        client.save_session()
         return 0
     if args.command == "notification-test":
         try:

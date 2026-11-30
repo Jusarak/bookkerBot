@@ -7,7 +7,7 @@ from email.message import EmailMessage
 from hashlib import sha256
 from urllib.parse import urlsplit
 
-from parking_booking import write_json
+from bookker_common import write_json
 from parking_schedule import ZONE
 
 
