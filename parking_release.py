@@ -15,7 +15,8 @@ from pathlib import Path
 
 from bookker_bot import BookkerClient
 from bookker_common import MADRID
-from parking_api import ApiSession, capturing, parking_on
+from parking_api import ACCESS_PATH, CONFIRMED, ApiProblem, ApiSession, capturing, parking_floor
+import parking_desk
 from parking_fanout import ReleaseWindow, direct_release
 from parking_notify import RenewalMail, alert_expiry, session_generation
 from parking_schedule import (
@@ -134,6 +135,15 @@ def run_release(schedule, clock, state, make_client, emit, *, dry_run, keep_dupl
                 schedule, occurrence, state, clock, lambda: make_client(session), record,
                 dry_run=dry_run, keep_duplicates=keep_duplicates,
             )
+            keeper = detail.pop("retained_booking", None)
+            if not dry_run and (status == "already_booked" or (status == "confirmed" and keeper)):
+                def follow_up(api):
+                    floors = parking_floor_ids(api, schedule)
+                    return reconcile_desk_date(api, floors, occurrence.target, state, clock, keeper=keeper)
+
+                outcome, submissions = desk_result(
+                    lambda: with_session(session, follow_up, make_client=make_client))
+                window.note("desk_reconciliation", outcome=outcome, submissions=submissions)
             expired = bool(detail.pop("session_expired", False))
             if (status == "auth_required" or expired) and not dry_run:
                 try:
@@ -152,14 +162,79 @@ def make_bookker_client(session):
                          auth_state_path=session, channel=os.environ.get("PLAYWRIGHT_CHANNEL") or None)
 
 
-def with_session(session, work):
+def with_session(session, work, *, make_client=None):
     """Open the saved session, hand an ApiSession to `work`, and always close up."""
-    client, capture = capturing(lambda: make_bookker_client(session))
+    client, capture = capturing(lambda: (make_client or make_bookker_client)(session))
     try:
         client.open_with_session(timezone_id=MADRID)
         return work(ApiSession(client.page, capture.headers))
     finally:
         client.close()
+
+
+def parking_floor_ids(api, schedule):
+    access = api.call(ACCESS_PATH)
+    floors = [parking_floor(access, schedule.building, floor)[1].get("id") for floor in schedule.floors]
+    if not all(isinstance(floor, str) and floor for floor in floors) or len(set(floors)) != len(floors):
+        raise ApiProblem("Bookker did not return distinct parking floor IDs.")
+    return set(floors)
+
+
+def parking_dates(rows, floors, *, keeper=None):
+    days = set()
+    for row in rows:
+        if str(row.get("status", "")).upper() not in CONFIRMED:
+            continue
+        resource = row.get("resource") or {}
+        if (resource.get("floor") or {}).get("id") not in floors:
+            continue
+        booking = row.get("id")
+        if not booking or not resource.get("id"):
+            raise ApiProblem("Incomplete active parking row.")
+        if keeper is None or booking == keeper:
+            days.add(parking_desk.date_at(row.get("startDate")))
+    return days
+
+
+def reconcile_desk_date(api, floors, day, state, clock, *, submit=True, keeper=None):
+    rows = api.bookings(day, day)
+    if day not in parking_dates(rows, floors, keeper=keeper):
+        return "parking_unverified", 0
+    return parking_desk.reconcile(api, rows, day, state, floors,
+                                  today=clock.now().astimezone(ZONE).date(), submit=submit)
+
+
+def desk_result(work):
+    try:
+        return work()
+    except Exception:
+        # Bookker exceptions can contain session or account material.
+        return "uncertain", 0
+
+
+def reconcile_parked_desks(schedule, state, first, last, clock, *, submit, emit=journal):
+    """Find dates from Bookings, then recheck each under the release date lock."""
+    def work(api):
+        floors = parking_floor_ids(api, schedule)
+        days = parking_dates(api.bookings(first, last), floors)
+        failed = False
+        for day in sorted(day for day in days if first <= day <= last):
+            with session_lock(state / f"{day}.lock", nonblocking=True) as acquired:
+                if acquired:
+                    outcome, submissions = desk_result(
+                        lambda: reconcile_desk_date(api, floors, day, state, clock, submit=submit))
+                else:
+                    outcome, submissions = "competing", 0
+                emit({"event": "desk_reconciliation", "target_date": day.isoformat(),
+                      "outcome": outcome, "submissions": submissions})
+                failed |= outcome in {"uncertain", "competing"}
+        return int(failed)
+
+    try:
+        return with_session(state / "session.json", work)
+    except Exception:
+        emit({"event": "desk_scan", "outcome": "uncertain", "submissions": 0})
+        return 1
 
 
 def show_bookings(session, first, last):
@@ -251,6 +326,11 @@ def main(argv=None):
                           help="First local date to list. Defaults to today.")
     bookings.add_argument("--to-date", type=iso_date, metavar="YYYY-MM-DD",
                           help="Last local date to list, inclusive. Defaults to four weeks out.")
+    desks = commands.add_parser("reconcile-desks", help="Reconcile desks for dates already holding parking")
+    desks.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"))
+    desks.add_argument("--to-date", type=iso_date, metavar="YYYY-MM-DD",
+                       help="Last Madrid date to scan, inclusive. Defaults to four weeks out.")
+    desks.add_argument("--confirm", action="store_true", help="Submit for real. Without this, only preview.")
     cancel = commands.add_parser("cancel", help="Delete one reservation by its id")
     cancel.add_argument("--booking", required=True, help="Reservation id, as `bookings` prints it")
     cancel.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"))
@@ -278,6 +358,13 @@ def main(argv=None):
         first = args.from_date or datetime.now(ZONE).date()
         show_bookings(args.state_dir / "session.json", first, args.to_date or first + timedelta(days=28))
         return 0
+    if args.command == "reconcile-desks":
+        clock = WallClock()
+        today = clock.now().astimezone(ZONE).date()
+        if args.to_date and args.to_date < today:
+            desks.error("--to-date must be today or later in Madrid")
+        return reconcile_parked_desks(PRODUCTION, args.state_dir, today, args.to_date or today + timedelta(days=28),
+                                      clock, submit=args.confirm)
     if args.command == "cancel":
         return cancel_booking(args.state_dir / "session.json", args.booking, confirm=args.confirm)
     if args.command == "save-session":

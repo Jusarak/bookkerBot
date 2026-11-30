@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
+import parking_desk
 from bookker_common import MADRID, write_json
 from parking_schedule import ZONE
 
@@ -61,10 +62,9 @@ def receipt_answers(state_dir, day):
     return (next(iter(confirmed.values())) if len(confirmed) == 1 else None), discarded
 
 
-def active_booking(api, state_dir, day):
+def active_booking(api, state_dir, day, rows):
     from parking_api import ACCESS_PATH, CONFIRMED, ApiProblem, parking_floor, parking_on
 
-    rows = api.bookings(day, day)
     if not rows:
         return None
 
@@ -149,8 +149,18 @@ def refresh(state_dir, display_dir):
     display_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with session_lock(display_dir / "refresh.lock"):
         day = madrid_now().date()
+
+        def read_day(api):
+            rows = api.bookings(day, day)
+            parking = active_booking(api, state_dir, day, rows)
+            try:
+                desk = parking_desk.display_status(api, rows, day)
+            except Exception:
+                desk = "unknown"
+            return parking, desk
+
         try:
-            booking = with_session(state_dir / "session.json", lambda api: active_booking(api, state_dir, day))
+            booking, desk = with_session(state_dir / "session.json", read_day)
         except Exception:
             # Bookker errors may contain account or session material.
             now = madrid_now()
@@ -173,8 +183,9 @@ def refresh(state_dir, display_dir):
             outcome = "booked" if plan else "map_unavailable"
         write_json(display_dir / SNAPSHOT, {
             "date": day.isoformat(), "verified_at": verified.isoformat(timespec="seconds"), "booking": summary,
+            "desk": desk,
         })
-        journal({"event": "parking_display_refresh", "outcome": outcome})
+        journal({"event": "parking_display_refresh", "outcome": outcome, "desk": desk})
         return 0
 
 
@@ -216,6 +227,16 @@ def render_page(snapshot, now):
         else:
             result = "<p>No parking booking today</p>"
 
+    desk = snapshot.get("desk")
+    if desk not in ("booked", "empty"):
+        desk_text = f"Desk {parking_desk.CODE} booking status unknown"
+    elif snapshot.get("failed"):
+        desk_text = f"Desk {parking_desk.CODE} booking status stale"
+    elif desk == "booked":
+        desk_text = f"Desk {parking_desk.CODE} booked · {parking_desk.BUILDING}, {parking_desk.FLOOR}"
+    else:
+        desk_text = f"No booking for desk {parking_desk.CODE} today"
+
     return f"""<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
@@ -240,6 +261,7 @@ def render_page(snapshot, now):
   <h1>Today's parking</h1>
   <time datetime="{day.isoformat()}">{date_label}</time>
   {result}
+  <p>{desk_text}</p>
   {verification}
 </main>
 </html>"""

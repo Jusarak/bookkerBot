@@ -210,6 +210,7 @@ def direct_release(schedule, occurrence, state, clock, make_client, emit, *, dry
         detail["receipt"] = receipt.name
 
         if confirmed:
+            detail["retained_booking"] = confirmed[0]["booking"]
             message = "Bookker listed the reservation this run created."
             if confirmed[0]["floor"]:
                 message += f" It is on the fallback floor {confirmed[0]['floor_name']}."

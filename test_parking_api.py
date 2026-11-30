@@ -9,6 +9,7 @@ import unittest
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import parking_api
@@ -30,6 +31,59 @@ NUMBERS = tuple(range(8, 18))  # the floor's numbering starts at 08
 CLEAN = '{"bookings":[{"id":"x"}]}'
 QUOTA = json.dumps({"status": 200, "error": "OK", "message": "4036-INVALID_USER_MAX_PARKING_BOOKING"})
 TAKEN = json.dumps({"status": 200, "error": "OK", "message": "4001-RESOURCE_ALREADY_HAS_BOOKING"})
+DESK_RESOURCE = "fixture-desk-cs04-13"
+DESK_FLOOR = "fixture-planta-s-ed-c"
+DESK_SUBCATEGORY = "fixture-workstation-subcategory"
+DESK_CATALOGUE = f"/api/v1/buildings/{BUILDING}/floors/{DESK_FLOOR}/resources"
+DESK_FREE = (f"/api/v1/users/me/buildings/{BUILDING}/floors/{DESK_FLOOR}"
+             f"/workstations/subcategories/{DESK_SUBCATEGORY}/free")
+DESK_CREATE = "/api/v1/users/me/bookings/workstations/standard"
+
+
+def access_catalogue():
+    return {
+        "buildings": [{"id": BUILDING, "name": "NEWTON", "timezone": "Europe/Madrid",
+                       "parkingRule": {"shifts": [{"startMs": a, "endMs": b} for a, b in SHIFTS]}}],
+        "floors": [
+            *({"id": floor, "name": name, "buildingId": BUILDING, "type": "PARKING",
+               "subcategoryIds": [SUBCATEGORY]} for name, floor in FLOORS.items()),
+            {"id": DESK_FLOOR, "name": "Planta S Ed-C", "buildingId": BUILDING, "type": "OFFICE",
+             "subcategoryIds": [DESK_SUBCATEGORY]},
+            {"id": "fixture-other-floor", "name": "Planta S Ed-C", "buildingId": "fixture-other-building",
+             "type": "OFFICE", "subcategoryIds": [DESK_SUBCATEGORY]},
+        ],
+        "subcategories": [{"id": SUBCATEGORY, "name": "Parking", "category": "PARKING"},
+                          {"id": DESK_SUBCATEGORY, "category": "WORKSTATION"},
+                          {"id": "fixture-other-subcategory", "category": "WORKSTATION"}],
+    }
+
+
+def desk_catalogue():
+    desk = {"id": DESK_RESOURCE, "name": "DESK  CS04/13", "status": "ACTIVATED", "visible": True,
+            "floor": {"id": DESK_FLOOR}, "subcategory": {"id": DESK_SUBCATEGORY},
+            "resourceRule": {"allDayBookings": True, "maximumAdvance": 7,
+                             "startTime": 25200000, "endTime": 82800000}}
+    return {"resources": [desk,
+                          {**desk, "id": "fixture-wrong-code", "name": "DESK  CS4/13"},
+                          {**desk, "id": "fixture-wrong-name", "name": "DESK CS04/13"},
+                          {**desk, "id": "fixture-hidden", "visible": False},
+                          {**desk, "id": "fixture-inactive", "status": "DEACTIVATED"},
+                          {**desk, "id": "fixture-wrong-floor", "floor": {"id": "fixture-other-floor"}},
+                          {**desk, "id": "fixture-wrong-subcategory",
+                           "subcategory": {"id": "fixture-other-subcategory"}}]}
+
+
+def desk_window(day):
+    first = datetime.combine(day, time(), MADRID)
+    return int(first.timestamp() * 1000), int((first + timedelta(days=1)).timestamp() * 1000)
+
+
+def desk_row(day, *, resource=DESK_RESOURCE, status="PENDING"):
+    start, end = desk_window(day)
+    return {"id": "fixture-desk-booking", "startDate": start, "endDate": end, "status": status,
+            "resourceType": "STANDARD",
+            "resource": {"id": resource, "name": "DESK  CS04/13", "floor": {"id": DESK_FLOOR},
+                         "subcategory": {"id": DESK_SUBCATEGORY, "category": "WORKSTATION"}}}
 
 
 def identity(floor="Parking Superficie C"):
@@ -194,6 +248,12 @@ class DirectReleaseTests(unittest.TestCase):
         self.cancel_fails = set()
         self.creates = []
         self.free_calls = []
+        self.fail_bookings = False
+        self.desk_submissions = []
+        self.desk_reads = []
+        self.desk_free_calls = []
+        self.desk_resources = desk_catalogue()
+        self.desk_mode = "available"
 
     # --- fake Bookker -------------------------------------------------------
     def rows(self, slots):
@@ -210,15 +270,28 @@ class DirectReleaseTests(unittest.TestCase):
         if self.expired:
             return {"status": 403, "json": None, "text": "sign in"}
         if path == parking_api.ACCESS_PATH:
-            return {"status": 200, "json": {
-                "buildings": [{"id": BUILDING, "name": "NEWTON", "timezone": "Europe/Madrid",
-                               "parkingRule": {"shifts": [{"startMs": a, "endMs": b} for a, b in SHIFTS]}}],
-                "floors": [{"id": floor, "name": name, "buildingId": BUILDING, "type": "PARKING",
-                            "subcategoryIds": [SUBCATEGORY]} for name, floor in FLOORS.items()],
-                "subcategories": [{"id": SUBCATEGORY, "name": "Parking", "category": "PARKING"}]}}
+            return {"status": 200, "json": access_catalogue()}
         if path == parking_api.VEHICLES_PATH:
             return {"status": 200, "json": {"vehicles": [{"vehicleId": VEHICLE, "vehicleBuildings": [
                 {"buildingId": BUILDING, "vehicleStatus": "VALIDATED"}]}]}}
+        if path == DESK_CATALOGUE:
+            self.assertEqual((method, arg["body"]), ("GET", None))
+            self.desk_reads.append(path)
+            return {"status": 200, "json": self.desk_resources}
+        if urlsplit(path).path == DESK_FREE:
+            self.assertEqual((method, arg["body"]), ("GET", None))
+            start, end = desk_window(self.target)
+            self.assertEqual(parse_qs(urlsplit(path).query), {
+                "bookingDays[0].startDate": [str(start)], "bookingDays[0].endDate": [str(end)],
+                "allDayBookings": ["true"],
+            })
+            self.desk_free_calls.append((start, end))
+            resources = [{"id": "fixture-neighbor", "name": "DESK  CS04/13"}]
+            if self.desk_mode != "occupied":
+                resources.append({"id": DESK_RESOURCE})
+            return {"status": 200, "json": {"freeResources": resources}}
+        if path == DESK_CREATE:
+            return self.create_desk(method, arg["body"])
         if path.startswith("/api/v1/buildings/"):
             prefix = PREFIX[next(name for name, floor in FLOORS.items() if floor in path)]
             # Bookker returns its own arbitrary order; the worker must sort it.
@@ -229,6 +302,8 @@ class DirectReleaseTests(unittest.TestCase):
         if path.startswith("/api/v2/user/bookings"):
             # Bookker treats rangeEndDate as exclusive, so the worker must ask past the target.
             self.assertIn(f"rangeEndDate={self.target + timedelta(days=1)}", path)
+            if self.fail_bookings:
+                return {"status": 503, "json": None}
             return {"status": 200, "json": {
                 "userIsOrganizer": self.existing + self.rows(self.listed & set(self.creates))}}
         if path == parking_api.FREE_PATH:
@@ -242,6 +317,22 @@ class DirectReleaseTests(unittest.TestCase):
             self.listed.discard(booking.removeprefix("booking-"))
             return {"status": 204, "json": {}}
         raise AssertionError(f"unexpected call {method} {path}")
+
+    def create_desk(self, method, body):
+        day = self.target
+        start, end = desk_window(day)
+        self.assertEqual((method, body), ("POST", [{"startDate": start, "endDate": end,
+                                                  "resource": {"id": DESK_RESOURCE}, "allDayBooking": True}]))
+        with parking_release.session_lock(self.state / f"{day}.lock", nonblocking=True) as acquired:
+            self.assertFalse(acquired, "desk submission must keep the parking date lock")
+        self.desk_submissions.append((DESK_RESOURCE, day, start, end))
+        if self.desk_mode == "http_conflict":
+            return {"status": 409, "json": {}}
+        if self.desk_mode not in {"lost_unlisted", "accepted_unlisted"}:
+            self.existing.append(desk_row(day))
+        if self.desk_mode.startswith("lost"):
+            raise TimeoutError("simulated lost response")
+        return {"status": 200, "json": {"bookings": [desk_row(day)]}}
 
     def burst(self, arg):
         """Mirror the in-page script: one batch per turn, stopping on a clean answer."""
@@ -284,7 +375,7 @@ class DirectReleaseTests(unittest.TestCase):
         self.lines = lines
         return status, message, detail
 
-    def run_entry(self, *args, notifications=False, during_launch=None):
+    def run_entry(self, *args, notifications=False, during_launch=None, command="run"):
         """Drive the real `run` entry point against the fake Bookker."""
         stdout = io.StringIO()
         clock = FixtureClock(self.occurrence.wake)
@@ -304,7 +395,7 @@ class DirectReleaseTests(unittest.TestCase):
             patch.object(parking_release, "make_bookker_client", side_effect=make),
             contextlib.redirect_stdout(stdout),
         ):
-            code = parking_release.main(["run", "--state-dir", str(self.state), *args])
+            code = parking_release.main([command, "--state-dir", str(self.state), *args])
         self.lines = [json.loads(line) for line in stdout.getvalue().splitlines()]
         return code, self.lines
 
@@ -446,6 +537,201 @@ class DirectReleaseTests(unittest.TestCase):
         self.assertEqual(trace[-1]["kept"], 0)
         self.assertEqual(self.cancelled, ["booking-sc-09"])
         self.assertTrue(self.intent().exists())
+        self.assertEqual(self.desk_outcome(trace), [("booked", 1)])
+
+    def desk_outcome(self, lines):
+        return [(line["outcome"], line["submissions"])
+                for line in lines if line["event"] == "desk_reconciliation"]
+
+    def test_exact_desk_follows_new_fallback_parking_and_duplicate_cleanup(self):
+        self.accepted = self.listed = {"tq-08", "tq-09"}
+        code, lines = self.run_entry()
+        self.assertEqual((code, lines[-1]["outcome"]), (0, "confirmed"))
+        self.assertLess(self.events().index("duplicate_released"), self.events().index("desk_reconciliation"))
+        self.assertEqual(self.desk_outcome(lines), [("booked", 1)])
+        self.assertEqual(self.desk_submissions, [(DESK_RESOURCE, self.target, *desk_window(self.target))])
+        self.assertEqual(self.cancelled, ["booking-tq-09"])
+        self.assertEqual(self.listed, {"tq-08"})
+
+        self.desk_mode = "occupied"
+        code, lines = self.run_entry()
+        self.assertEqual((code, lines[-1]["outcome"]), (0, "already_booked"))
+        self.assertEqual(self.desk_outcome(lines), [("booked", 0)])
+        self.assertEqual(len(self.desk_submissions), 1)
+        self.assertEqual(self.desk_free_calls, [desk_window(self.target)])
+
+    def test_preview_absence_unverified_parking_and_quota_make_no_desk_request(self):
+        self.existing = self.rows({"tq-08"})
+        _, lines = self.run_entry("--dry-run")
+        self.assertEqual(lines[-1]["outcome"], "already_booked")
+        self.assertEqual(self.desk_outcome(lines), [])
+
+        self.existing = []
+        _, lines = self.run_entry("--dry-run")
+        self.assertEqual(lines[-1]["outcome"], "preview")
+        self.assertEqual(self.desk_outcome(lines), [])
+        self.accepted = self.listed = set()
+        _, lines = self.run_entry()
+        self.assertEqual(lines[-1]["outcome"], "unavailable")
+
+        def quota(arg):
+            burst = original_burst(arg)
+            for answer in burst["results"]:
+                answer["text"] = QUOTA
+            return burst
+
+        original_burst = self.burst
+        with patch.object(self, "burst", side_effect=quota):
+            _, lines = self.run_entry()
+        self.assertEqual(lines[-1]["outcome"], "already_booked")
+        self.assertEqual(self.desk_outcome(lines), [("parking_unverified", 0)])
+
+        self.accepted = {"sc-08"}
+        _, lines = self.run_entry()
+        self.assertEqual(lines[-1]["outcome"], "uncertain")
+        self.assertEqual(self.desk_reads, [])
+        self.assertEqual(self.desk_submissions, [])
+
+    def test_confirmed_parking_must_still_list_the_retained_bay(self):
+        self.listed = {"sc-08", "sc-09"}
+
+        def recheck():
+            if self.creates:
+                self.listed.clear()
+                self.existing = self.rows({"tq-12"})
+
+        _, lines = self.run_entry(during_launch=recheck)
+        self.assertEqual(lines[-1]["outcome"], "confirmed")
+        self.assertEqual(self.desk_outcome(lines), [("parking_unverified", 0)])
+        self.assertEqual(self.desk_reads, [])
+        self.assertEqual(self.cancelled, ["booking-sc-09"])
+
+    def test_failed_parking_recheck_leaves_the_confirmed_parking_result(self):
+        self.listed = {"sc-08"}
+
+        def recheck():
+            self.fail_bookings = bool(self.creates)
+
+        code, lines = self.run_entry(during_launch=recheck)
+        self.assertEqual((code, lines[-1]["outcome"]), (0, "confirmed"))
+        self.assertEqual(self.desk_outcome(lines), [("uncertain", 0)])
+        self.assertEqual((self.desk_reads, self.desk_submissions, self.cancelled), ([], [], []))
+
+    def test_existing_parking_and_lost_response_reconcile_without_reposting(self):
+        self.existing = self.rows({"sc-08"})
+        self.desk_mode = "lost_listed"
+        _, lines = self.run_entry()
+        self.assertEqual(self.desk_outcome(lines), [("booked", 1)])
+        _, lines = self.run_entry()
+        self.assertEqual(self.desk_outcome(lines), [("booked", 0)])
+        self.assertEqual(len(self.desk_submissions), 1)
+        self.assertEqual(self.creates, [])
+        self.assertEqual(self.cancelled, [])
+
+    def test_occupied_conflicting_and_unsettled_desk_preserve_held_parking(self):
+        parking = self.rows({"tq-08"})
+        self.existing = parking.copy()
+        self.desk_mode = "occupied"
+        _, lines = self.run_entry()
+        self.assertEqual(self.desk_outcome(lines), [("unavailable", 0)])
+
+        self.desk_mode = "available"
+        overlap = desk_row(self.target - timedelta(days=1), resource="fixture-other-desk")
+        self.existing.append({**overlap, "endDate": overlap["endDate"] + 3_600_000})
+        _, lines = self.run_entry()
+        self.assertEqual(self.desk_outcome(lines), [("conflict", 0)])
+        self.assertEqual(self.desk_free_calls, [desk_window(self.target)])
+        self.existing = parking.copy()
+        self.desk_mode = "lost_unlisted"
+        _, lines = self.run_entry()
+        self.assertEqual(self.desk_outcome(lines), [("uncertain", 1)])
+        pending = self.state / f"{self.target}.desk-cs04-13-pending.json"
+        self.assertTrue(pending.exists())
+        _, lines = self.run_entry()
+        self.assertEqual(self.desk_outcome(lines), [("uncertain", 0)])
+        self.existing.append(desk_row(self.target))
+        _, lines = self.run_entry()
+        self.assertEqual(self.desk_outcome(lines), [("booked", 0)])
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.existing[0], parking[0])
+        self.assertEqual((len(self.desk_submissions), self.creates, self.cancelled), (1, [], []))
+
+    def test_operator_chosen_release_and_existing_dates_use_the_parking_date(self):
+        self.occurrence = Schedule(time(7), (5,), "NEWTON", "Parking Superficie C").occurrence(date(2026, 12, 5))
+        self.target = self.occurrence.target
+        self.existing = self.rows({"sc-08"})
+        cli = ("--at", "2026-12-05T07:00:00", "--building", "NEWTON",
+               "--floor", "Parking Superficie C", "--fanout", "1")
+        _, lines = self.run_entry(*cli, command="live-test")
+        self.assertEqual(self.desk_outcome(lines), [])
+        self.assertEqual(self.desk_submissions, [])
+        _, lines = self.run_entry(*cli, "--confirm", command="live-test")
+        self.assertEqual(self.desk_outcome(lines), [("booked", 1)])
+        self.assertEqual(self.desk_submissions[0][1], date(2026, 12, 12))
+
+        self.existing = self.rows({"tq-08"})
+        _, lines = self.run_entry("--to-date", str(self.target), command="reconcile-desks")
+        self.assertEqual(self.desk_outcome(lines), [("preview", 0)])
+        self.assertEqual(len(self.desk_submissions), 1)
+        _, lines = self.run_entry("--to-date", str(self.target), "--confirm", command="reconcile-desks")
+        self.assertEqual(self.desk_outcome(lines), [("booked", 1)])
+        self.assertEqual(len(self.desk_submissions), 2)
+
+    def test_existing_date_scan_does_not_submit_outside_the_seven_day_window(self):
+        self.target += timedelta(days=1)
+        self.existing = self.rows({"tq-08"})
+        code, lines = self.run_entry("--to-date", str(self.target), "--confirm", command="reconcile-desks")
+        self.assertEqual((code, self.desk_outcome(lines)), (0, [("unavailable", 0)]))
+        self.assertEqual((self.desk_free_calls, self.desk_submissions), ([], []))
+
+    def test_existing_date_scan_rechecks_parking_before_submitting(self):
+        self.existing = self.rows({"tq-08"})
+        fetch = self.fetch
+
+        def parking_removed(arg):
+            answer = fetch(arg)
+            if arg["path"].startswith("/api/v2/user/bookings?"):
+                self.existing.clear()
+            return answer
+
+        with patch.object(self, "fetch", side_effect=parking_removed):
+            _, lines = self.run_entry("--to-date", str(self.target), "--confirm", command="reconcile-desks")
+        self.assertEqual(self.desk_outcome(lines), [("parking_unverified", 0)])
+        self.assertEqual((self.desk_reads, self.desk_submissions), ([], []))
+
+    def test_whole_day_uses_both_madrid_midnight_offsets_through_the_worker(self):
+        for day, hours in ((date(2026, 3, 29), 23), (date(2026, 10, 25), 25)):
+            with self.subTest(day=day):
+                self.occurrence = Schedule(time(7), (6,), "NEWTON", "Parking Superficie C").occurrence(
+                    day - timedelta(days=7))
+                self.target = day
+                self.existing = self.rows({"sc-08"})
+                code, lines = self.run_entry("--to-date", str(day), "--confirm", command="reconcile-desks")
+                self.assertEqual((code, self.desk_outcome(lines)), (0, [("booked", 1)]))
+                resource, target, start, end = self.desk_submissions[-1]
+                self.assertEqual((resource, target, end - start), (DESK_RESOURCE, day, hours * 3_600_000))
+
+    def test_ambiguous_office_catalogue_does_not_disturb_held_parking(self):
+        self.existing = self.rows({"tq-08"})
+        resources = self.desk_resources["resources"]
+        resources.append({**resources[0], "id": "fixture-ambiguous-desk"})
+        code, lines = self.run_entry()
+        self.assertEqual((code, lines[-1]["outcome"]), (0, "already_booked"))
+        self.assertEqual(self.desk_outcome(lines), [("uncertain", 0)])
+        self.assertEqual((self.desk_free_calls, self.desk_submissions, self.cancelled), ([], [], []))
+
+    def test_create_conflict_and_unverified_success_are_reported_separately(self):
+        self.existing = self.rows({"sc-08"})
+        self.desk_mode = "http_conflict"
+        _, lines = self.run_entry()
+        self.assertEqual(self.desk_outcome(lines), [("conflict", 1)])
+        self.desk_mode = "accepted_unlisted"
+        _, lines = self.run_entry()
+        self.assertEqual(self.desk_outcome(lines), [("uncertain", 1)])
+        _, lines = self.run_entry()
+        self.assertEqual(self.desk_outcome(lines), [("uncertain", 0)])
+        self.assertEqual(lines[-1]["outcome"], "already_booked")
+        self.assertEqual((len(self.desk_submissions), self.creates, self.cancelled), (2, [], []))
 
     def test_a_second_worker_on_the_same_target_date_stands_down(self):
         import fcntl

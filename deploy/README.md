@@ -244,6 +244,103 @@ not do the job. If Bookker ever changes its API, `parking_release.py bookings`
 and `cancel` still work against whatever answers, and the removed path is in the
 git history up to `02b69e2`.
 
+## Same-date desk reconciliation
+
+`parking_release.py run` is the scheduled entry point. A confirmed
+`live-test --confirm` follows the same path using its chosen Madrid target
+date. After the parking burst, Bookings readback and duplicate cleanup, a real
+run reopens the installed session and reads Bookings under the same date lock.
+The retained bay or an already-held bay on a configured parking floor must
+still be active. `run --dry-run` and `live-test` without `--confirm` make zero
+desk submissions.
+
+For dates that already hold parking, use the same service account,
+environment and checkout as the parking worker. Run outside a scheduled
+parking release window.
+
+```sh
+.venv/bin/python -B parking_release.py run --dry-run
+.venv/bin/python -B parking_release.py reconcile-desks
+.venv/bin/python -B parking_release.py reconcile-desks --confirm
+```
+
+`run --dry-run` previews the worker in its release window. `reconcile-desks`
+previews upcoming dates and `reconcile-desks --confirm` enables submissions.
+Both discover dates from active parking in Bookings, starting today in Madrid
+and ending four weeks out by default. `--to-date YYYY-MM-DD` sets the inclusive
+scan end. Each date is read again under its release lock. New desk bookings
+use the resource's advance limit of seven Madrid calendar days. The worker
+emits `desk_reconciliation` separately from the parking outcome with the
+date, outcome and number of submissions.
+
+Only a `PENDING` or `CONFIRMED` Bookings row for the exact resource, floor
+and whole-day interval confirms the desk. The worker reads Bookings after
+any submission, including a lost response. An unsettled submission leaves a
+date-only `*.desk-cs04-13-pending.json` record in the worker state directory.
+A later exact Bookings match clears it on a real run. If it stays uncertain,
+establish the original request's outcome in Bookker before clearing the guard
+to retry. After making or changing a booking for today, start
+`sudo systemctl start bookker-parking-display-refresh.service` to refresh
+the display at `http://127.0.0.1:8504/`.
+
+### Redacted Bookker evidence
+
+On 30 November 2026 the operator used the installed session for catalogue
+and availability reads and inspected the JavaScript loaded by Bookker's
+**Add a Desk booking** form.
+
+- `ACCESS_PATH` listed `NEWTON` in `Europe/Madrid` and its `OFFICE` floor
+  `Planta S Ed-C`. The floor's `subcategoryIds` linked an accessible
+  `WORKSTATION` subcategory with shifts disabled. `FLOOR_RESOURCES` listed
+  exactly one visible, `ACTIVATED` row named `DESK  CS04/13`, with two spaces.
+  The worker matches its nested `floor.id` and `subcategory.id` to that
+  scope and uses the resource ID from the catalogue.
+- The resource rule had `allDayBookings: true`, `maximumAdvance: 7`,
+  `startTime: 25200000` and `endTime: 82800000`, representing 07:00–23:00.
+  The whole-day form sends consecutive Madrid midnights as epoch milliseconds.
+  Each midnight uses the offset in effect on its date.
+- The form's `findFree` makes a GET to
+  `/api/v1/users/me/buildings/{building}/floors/{floor}/workstations/subcategories/{subcategory}/free`.
+  It sends the URL-encoded keys `bookingDays[0].startDate`,
+  `bookingDays[0].endDate` and `allDayBookings=true`. Bookker returned the
+  exact resource ID in `freeResources` for an upcoming date with parking.
+- `chunk-J4VA2B7T.js` calls `workstationApi.createStandard` for the selected
+  desk. `chunk-5ATBFEZG.js` sends one POST to
+  `/api/v1/users/me/bookings/workstations/standard` with the body
+  `[{"startDate": start_ms, "endDate": end_ms, "resource": {"id": target_id}, "allDayBooking": true}]`.
+  The form reads `bookings` from the create response. The worker verifies
+  the reservation against account Bookings. Bookker uses `PENDING` before
+  check-in and `CONFIRMED` after check-in. The nested
+  `resource.subcategory.category` identifies other workstation bookings.
+
+The earlier sandbox probes stopped at Chromium startup, including with a
+writable temp directory. The operator's evidence came from authenticated
+read-only calls and the form code. Create and readback verification here
+used synthetic responses and made zero live reservations.
+
+### Offline verification
+
+`python3 -B -m unittest test_parking_release test_parking_api test_parking_display`
+exercises the worker and display entry points through the production adapter.
+`make offline-tests` runs the full offline suite. Fixtures use synthetic IDs
+and the observed Bookker response shapes. They assert the availability query
+and POST body, including 23- and 25-hour intervals on Madrid clock-change days.
+
+| Fixture case | Simulated desk submissions |
+| --- | ---: |
+| New parking on the fallback floor after duplicate cleanup | 1 |
+| Held parking, including an operator-chosen Saturday and existing-date reconciliation | 1 per eligible date |
+| Preview, absent parking, ambiguous quota, unverified parking or missing retained bay | 0 |
+| Occupied desk, overlapping account desk, exact existing match, ambiguous catalogue or eighth advance day | 0 |
+| Lost response followed by exact Bookings readback | 1, then 0 on repeat |
+| Lost response or success response without matching readback | 1, then 0 while unresolved |
+
+The display fixture checks the shared Bookings read and verifies
+**Desk CS04/13 booked · NEWTON, Planta S ED-C** with and without parking.
+It also checks moves, cancellations, partial or wrong-date intervals, legacy
+snapshots, read failures and continued parking-map rendering when the desk
+catalogue read fails. Display refresh submits zero desk requests.
+
 ## Today's parking display
 
 The display runs separately from the release worker. Its persistent timer runs
@@ -260,6 +357,13 @@ wins, with booking ID breaking ties. For changes after the morning refresh,
 start the refresh service manually. The page checks the Madrid date on every
 request and shows the age of same-day data if the refresh fails. An empty day
 requires a readable Bookings list.
+
+The refresh shares that day's Bookings rows with the desk check. The page
+shows the verified CS04/13 booking as text, even when there is no parking.
+A refresh reflects a moved or cancelled desk. A failed desk check leaves the
+parking map available and shows unknown desk status. A failed Bookings refresh
+marks any earlier same-day desk verification stale. Older snapshots and
+snapshots from before the desk field show unknown.
 
 ### Install and publish
 

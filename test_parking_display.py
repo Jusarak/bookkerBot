@@ -17,7 +17,9 @@ import parking_api
 import parking_display as display
 import parking_release
 from bookker_common import write_json
-from test_parking_api import BUILDING, FLOORS, SUBCATEGORY, FakeClient, identity
+from test_parking_api import (
+    DESK_CATALOGUE, FLOORS, FakeClient, access_catalogue, desk_catalogue, desk_row, desk_window, identity,
+)
 from test_parking_renewal import OfflineConnection
 
 SC = "Parking Superficie C"
@@ -52,8 +54,11 @@ class DailyDisplayTests(unittest.TestCase):
         self.now = SATURDAY
         self.rows = []
         self.bookings_error = None
+        self.desk_resources = desk_catalogue()
         self.headers = dict.fromkeys(parking_api.FORWARDED, "fixture")
         self.requests = []
+        self.api_calls = []
+        self.booking_reads = 0
         clock = patch.object(display, "madrid_now", side_effect=lambda: self.now)
         clock.start()
         self.addCleanup(clock.stop)
@@ -80,16 +85,17 @@ class DailyDisplayTests(unittest.TestCase):
         return plan
 
     def fetch(self, args):
+        self.api_calls.append((args["method"], args["path"]))
         self.assertEqual(args["method"], "GET")
         target = self.now.date()
         bookings = parking_api.BOOKINGS_PATH.format(start=target, end=target + timedelta(days=1))
         if args["path"] == bookings:
+            self.booking_reads += 1
             data = self.bookings_error if self.bookings_error is not None else {"userIsOrganizer": self.rows}
         elif args["path"] == parking_api.ACCESS_PATH:
-            data = {"buildings": [{"name": "NEWTON", "id": BUILDING, "timezone": "Europe/Madrid"}],
-                    "floors": [{"name": name, "id": code, "buildingId": BUILDING, "type": "PARKING",
-                                "subcategoryIds": [SUBCATEGORY]} for name, code in FLOORS.items()],
-                    "subcategories": [{"id": SUBCATEGORY, "category": "PARKING"}]}
+            data = access_catalogue()
+        elif args["path"] == DESK_CATALOGUE:
+            data = self.desk_resources
         else:
             self.fail(f"Unexpected API path {args['path']}")
         return {"status": 200, "json": data}
@@ -168,6 +174,7 @@ class DailyDisplayTests(unittest.TestCase):
         page, images = self.visit()
         self.assertIn("Sunday, 6 December 2026", page)
         self.assertIn("No parking booking today", page)
+        self.assertIn("No booking for desk CS04/13 today", page)
         self.assertEqual(images, [])
         self.assertEqual(self.requests, ["/"])
         for private_path in ("/today.json", "/session.json", "/2026-12-05.burst-result.json",
@@ -213,6 +220,68 @@ class DailyDisplayTests(unittest.TestCase):
         self.assertIn("Booking status unavailable", page)
         self.assertNotIn(code, page)
         self.assertEqual(images, [])
+
+    def test_exact_desk_display_shares_bookings_and_handles_moves_and_staleness(self):
+        day = self.now.date()
+        full = "Desk CS04/13 booked · NEWTON, Planta S ED-C"
+        empty = "No booking for desk CS04/13 today"
+        unknown = "Desk CS04/13 booking status unknown"
+        parking = self.row("keeper", SC, "sc-08", "PKC/08")
+        plan = self.install_plan(SC, "sc-08", "PKC/08", 20, 75, (177, 198, 214))
+
+        self.rows = [parking, desk_row(day)]
+        self.assertEqual(self.refresh(), 0)
+        self.assertEqual(self.booking_reads, 1)
+        self.assertIn(f"<p>{full}</p>", self.visit()[0])
+        self.assert_map(SC, "PKC/08", plan, 20, 75)
+
+        moved_floor = desk_row(day)
+        moved_floor["resource"]["floor"]["id"] = "fixture-other-floor"
+        for other in (desk_row(day, resource="fixture-moved-resource"), moved_floor,
+                      desk_row(day, status="CANCELLED"),
+                      {**desk_row(day), "endDate": desk_window(day)[1] - 60000},
+                      desk_row(day + timedelta(days=1))):
+            self.rows = [parking, other]
+            self.assertEqual(self.refresh(), 0)
+            page, _ = self.visit()
+            self.assertIn(empty, page)
+            self.assertNotIn(full, page)
+
+        self.rows = [desk_row(day, status="ACCEPTED")]
+        self.assertEqual(self.refresh(), 0)
+        self.assertIn(unknown, self.visit()[0])
+
+        self.rows = [desk_row(day, status="CONFIRMED")]
+        self.assertEqual(self.refresh(), 0)
+        page, images = self.visit()
+        self.assertIn("No parking booking today", page)
+        self.assertIn(full, page)
+        self.assertEqual(images, [])
+
+        self.now += timedelta(days=1)
+        page, _ = self.visit()
+        self.assertIn(unknown, page)
+        self.assertNotIn(full, page)
+        self.now -= timedelta(days=1)
+
+        self.bookings_error = {"userIsOrganizer": None}
+        self.assertEqual(self.refresh(), 1)
+        page, _ = self.visit()
+        self.assertIn("Desk CS04/13 booking status stale", page)
+        self.assertNotIn(full, page)
+
+        self.bookings_error = None
+        self.rows = [parking, desk_row(day)]
+        self.desk_resources = {"resources": None}
+        self.assertEqual(self.refresh(), 0)
+        self.assertIn(unknown, self.visit()[0])
+        self.assert_map(SC, "PKC/08", plan, 20, 75)
+        self.assertTrue(all(method == "GET" and "workstations/" not in path for method, path in self.api_calls))
+
+        snapshot = display.read_record(self.display / display.SNAPSHOT)
+        del snapshot["desk"]
+        write_json(self.display / display.SNAPSHOT, snapshot)
+        self.assertIn(unknown, self.visit()[0])
 
 
 if __name__ == "__main__":

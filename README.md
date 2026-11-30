@@ -46,6 +46,10 @@ a display; the phone flow in the deployment guide does the same thing remotely.
 is what the timer starts, and `--dry-run` warms up and reads release-time
 availability for every floor without posting anything.
 
+The parking worker checks confirmed parking dates for DESK CS04/13 at NEWTON,
+Planta S ED-C. See the [desk reconciliation and activation guide](deploy/README.md#same-date-desk-reconciliation)
+for preview, reconciliation of existing parking dates and display refresh.
+
 ## Offline verification
 
 ```sh
