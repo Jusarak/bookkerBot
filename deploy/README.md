@@ -284,7 +284,7 @@ status other than 408 or 429. A `refused` date makes `reconcile-desks` exit
 nonzero, and a later run may submit again. If it stays uncertain,
 establish the original request's outcome in Bookker before clearing the guard
 to retry. After making or changing a booking for today, start
-`sudo systemctl start bookker-parking-display-refresh.service` to refresh
+`systemctl --user start bookker-parking-display-refresh.service` to refresh
 the display at `http://127.0.0.1:8504/`.
 
 ### Redacted Bookker evidence
@@ -347,13 +347,16 @@ catalogue read fails. Display refresh submits zero desk requests.
 
 ## Today's parking display
 
-The display runs separately from the release worker. Its persistent timer runs
+The display runs separately from the release worker, as `marcos` user units in
+`deploy/user/`, like keepalive and phone renewal. Its state lives in
+`~/.local/state/bookker-parking-display/`. Its persistent timer runs
 at 00:05 and 06:30 Europe/Madrid every day, including weekends, and runs on
 startup if it missed a scheduled refresh. A failed refresh retries every ten
 minutes, up to twelve starts in three hours, so a Bookker or network outage at
 midnight does not leave the page unavailable all day. The 06:30 run picks up a
 session renewed overnight. Once the retries are spent, start the refresh by hand
-after fixing the cause; `sudo systemctl reset-failed` clears the start limit. The refresh uses the existing saved session and
+after fixing the cause; `systemctl --user reset-failed` clears the start limit.
+The refresh uses the existing saved session and
 reads today's Bookings for NEWTON / Parking Torres Quevedo and NEWTON / Parking
 Superficie C, including `PENDING` reservations.
 
@@ -392,33 +395,42 @@ package. The Git-ignored worktree copy at
 
 ```sh
 parking_map_source=/home/marcos/workspace/code/agent-jobs/bookker-daily-parking-display/verified-maps
-sudo install -d -o marcos -g marcos -m 0700 /var/lib/bookker-parking-display{,/maps}
-sudo install -o marcos -g marcos -m 0600 \
+display_state="$HOME/.local/state/bookker-parking-display"
+install -d -m 0700 "$display_state" "$display_state/maps"
+install -m 0600 \
   "$parking_map_source"/torres-quevedo.{png,json} \
   "$parking_map_source"/superficie-c.{png,json} \
-  /var/lib/bookker-parking-display/maps/
+  "$display_state/maps/"
 ```
+
+The units need lingering for `marcos` (`loginctl enable-linger marcos`), which
+keepalive already relies on.
 
 ```sh
 cd /home/marcos/workspace/code/bookkerBot
-sudo install -m 0644 deploy/bookker-parking-display.service \
-  deploy/bookker-parking-display-refresh.{service,timer} /etc/systemd/system/
-sudo systemd-analyze verify /etc/systemd/system/bookker-parking-display.service \
-  /etc/systemd/system/bookker-parking-display-refresh.{service,timer}
-sudo systemctl daemon-reload
-sudo systemctl enable --now bookker-parking-display.service bookker-parking-display-refresh.timer
-sudo systemctl start bookker-parking-display-refresh.service
-systemctl list-timers --all bookker-parking-display-refresh.timer
-journalctl -u bookker-parking-display-refresh.service -n 10 --no-pager -o cat
+units="$HOME/.config/systemd/user"
+install -d -m 0700 "$units"
+install -m 0644 deploy/user/bookker-parking-display.service \
+  deploy/user/bookker-parking-display-refresh.{service,timer} "$units/"
+systemd-analyze --user verify "$units"/bookker-parking-display.service \
+  "$units"/bookker-parking-display-refresh.{service,timer}
+systemctl --user daemon-reload
+systemctl --user enable --now bookker-parking-display.service bookker-parking-display-refresh.timer
+systemctl --user start bookker-parking-display-refresh.service
+systemctl --user list-timers --all bookker-parking-display-refresh.timer
+journalctl --user -u bookker-parking-display-refresh.service -n 10 --no-pager -o cat
 ss -ltnH 'sport = :8504'
 curl --fail --silent --show-error -o /dev/null http://127.0.0.1:8504/
 ```
+
+After a code update, restart the server so it loads the new page code:
+`systemctl --user restart bookker-parking-display.service`.
 
 Confirm the only listener is `127.0.0.1:8504` before publishing. Open the HTTPS
 URL printed by the helper on the phone with Tailscale connected. Tailnet
 access policy controls who can reach the display. The HTTP service serves the
 rendered snapshot and its single selected map from
-`/var/lib/bookker-parking-display/`. The saved session and worker receipts stay
+`~/.local/state/bookker-parking-display/`. The saved session and worker receipts stay
 in the private worker state directory.
 
 ```sh
@@ -430,8 +442,8 @@ Run a manual refresh after a booking change, cancellation, map update or
 session renewal. Inspect the refresh result in the journal.
 
 ```sh
-sudo systemctl start bookker-parking-display-refresh.service
-journalctl -u bookker-parking-display-refresh.service -n 10 --no-pager -o cat
+systemctl --user start bookker-parking-display-refresh.service
+journalctl --user -u bookker-parking-display-refresh.service -n 10 --no-pager -o cat
 ```
 
 ### Verify the Bookker plans and markers
@@ -484,14 +496,16 @@ local browser replay and `systemd-analyze verify`.
 ```sh
 cd /home/marcos/workspace/code/debian-server-hk
 sudo ./scripts/25-serve-app.sh --off 8504
-sudo systemctl disable --now bookker-parking-display-refresh.timer bookker-parking-display.service
-sudo systemctl stop bookker-parking-display-refresh.service
-sudo rm /etc/systemd/system/bookker-parking-display.service \
-  /etc/systemd/system/bookker-parking-display-refresh.{service,timer}
-sudo systemctl daemon-reload
-sudo rm -f /var/lib/bookker-parking-display/{today.json,refresh.lock} \
-  /var/lib/bookker-parking-display/maps/{torres-quevedo,superficie-c}.{png,json}
-sudo rmdir /var/lib/bookker-parking-display/maps /var/lib/bookker-parking-display
+systemctl --user disable --now bookker-parking-display-refresh.timer bookker-parking-display.service
+systemctl --user stop bookker-parking-display-refresh.service
+rm "$HOME/.config/systemd/user/bookker-parking-display.service" \
+  "$HOME/.config/systemd/user/bookker-parking-display-refresh."{service,timer}
+rm -rf "$HOME/.config/systemd/user/bookker-parking-display-refresh."{service,timer}.d
+systemctl --user daemon-reload
+display_state="$HOME/.local/state/bookker-parking-display"
+rm -f "$display_state"/{today.json,refresh.lock} \
+  "$display_state"/maps/{torres-quevedo,superficie-c}.{png,json}
+rmdir "$display_state/maps" "$display_state"
 ```
 
 Keep the verified map inputs private if you plan to reinstall the display.

@@ -1,0 +1,17 @@
+[Unit]
+Description=Refresh the Bookker daily parking display
+# Retry a failed read every ten minutes for about two hours, then wait for the timer.
+StartLimitIntervalSec=3h
+StartLimitBurst=12
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/workspace/code/bookkerBot
+ExecStart=%h/workspace/code/bookkerBot/.venv/bin/python -B parking_display.py refresh --display-dir=%S/bookker-parking-display
+StateDirectory=bookker-parking-display
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=2min
+Restart=on-failure
+RestartSec=10min

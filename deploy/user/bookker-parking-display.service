@@ -1,0 +1,13 @@
+[Unit]
+Description=Bookker daily parking display
+
+[Service]
+WorkingDirectory=%h/workspace/code/bookkerBot
+# Standard library only, so the system interpreter serves the page.
+ExecStart=/usr/bin/python3 -B parking_display.py serve --display-dir=%S/bookker-parking-display
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

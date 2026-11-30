@@ -3,6 +3,7 @@ Description=Refresh the parking display daily at 00:05 and 06:30 Madrid time
 
 [Timer]
 OnCalendar=*-*-* 00:05:00 Europe/Madrid
+# Picks up a session renewed overnight.
 OnCalendar=*-*-* 06:30:00 Europe/Madrid
 AccuracySec=1s
 Persistent=true

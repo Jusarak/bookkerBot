@@ -4,6 +4,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 from datetime import datetime
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +17,8 @@ from parking_schedule import ZONE
 
 BUILDING = "NEWTON"
 LOTS = {"Parking Torres Quevedo": "torres-quevedo", "Parking Superficie C": "superficie-c"}
-DISPLAY_DIR = Path("/var/lib/bookker-parking-display")
+# The user units pass %S/bookker-parking-display, which is this same folder.
+DISPLAY_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "bookker-parking-display"
 SNAPSHOT = "today.json"
 MAX_PLAN_BYTES = 5 * 1024 * 1024
 PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
