@@ -77,8 +77,24 @@ controls. The Bookings DOM callback test also uses Node.js when available.
 
 ## Scheduled parking on Debian
 
+At the release instant the worker asks for parking slots directly instead of
+searching for a free one. It posts to the same API Bookker's own web app uses,
+one `POST /api/v1/parkings/bookings/manual` per slot, in batches that each leave
+the browser in a single turn of its event loop and follow one another with no
+delay, preferring the slot numbers you choose and then ascending. No
+availability search and no DOM in the path. Bookker can accept more than one,
+so the worker keeps the first and deletes the rest.
+
+[Concurrent release attempts](deploy/README.md#concurrent-release-attempts)
+covers the direct calls, how refusals arrive as HTTP 200, the daily cap the
+burst races, and the duplicate policy.
+
 [Phone sign-in and session keepalive](deploy/README.md#phone-sign-in-and-session-keepalive)
 covers saving a Bookker login from a phone and keeping it active between uses.
 
 [Scheduled parking deployment and verification](deploy/README.md) covers the
 Debian oneshot, the generated calendar timer, offline traces and operator checks.
+
+[Live test on one chosen release](deploy/README.md#live-test-on-one-chosen-release)
+runs the fan-out against a single operator-chosen release instant with the
+recurring timer still disabled.

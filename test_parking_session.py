@@ -24,14 +24,17 @@ class KeepaliveTests(unittest.TestCase):
         self.updated = {"cookies": [], "origins": [{"origin": "https://bookker.test"}]}
         self.visit = AsyncMock(return_value=self.updated)
 
-    def run_check(self):
+    def run_check(self, *args):
         with patch.object(parking_session, "validate_session", self.visit):
-            return parking_session.main(["--state-dir", str(self.state)])
+            return parking_session.main(["--state-dir", str(self.state), *args])
 
-    def outcome(self, expected, *, code=0):
+    def outcome(self, expected, *, code=0, alert=None, args=()):
         with patch("builtins.print") as log:
-            self.assertEqual(self.run_check(), code)
-        self.assertEqual(json.loads(log.call_args.args[0]), {"event": "session_keepalive", "outcome": expected})
+            self.assertEqual(self.run_check(*args), code)
+        expected_line = {"event": "session_keepalive", "outcome": expected}
+        if alert is not None:
+            expected_line["alert"] = alert
+        self.assertEqual(json.loads(log.call_args.args[0]), expected_line)
 
     def test_contact_starts_after_sign_in_and_only_changed_state_is_replaced(self):
         self.outcome("awaiting_sign_in")
@@ -47,8 +50,8 @@ class KeepaliveTests(unittest.TestCase):
     def test_sign_in_redirect_waits_for_new_state_and_temporary_failures_retry(self):
         write_json(self.session, self.original)
         self.visit.side_effect = SignInRequired
-        self.outcome("sign_in_required")
-        self.outcome("sign_in_required")
+        self.outcome("sign_in_required", alert="unconfigured")
+        self.outcome("sign_in_required", alert="unconfigured")
         self.visit.assert_awaited_once()
         write_json(self.session, self.original)
         self.visit.side_effect = SignInIncomplete
@@ -56,6 +59,32 @@ class KeepaliveTests(unittest.TestCase):
         self.assertEqual(json.loads(self.session.read_bytes()), self.original)
         self.visit.side_effect = None
         self.outcome("refreshed")
+
+    def test_expiry_alerts_once_per_session_long_before_any_release(self):
+        """The keepalive, not the release worker, is what reaches the phone in time."""
+        write_json(self.session, self.original)
+        self.visit.side_effect = SignInRequired
+        mailer = Mock()
+        with patch.object(parking_session, "RenewalMail", return_value=mailer):
+            self.outcome("sign_in_required", alert="sent")
+            mailer.send.assert_called_once_with(mailer.message.return_value)
+            occurrence = mailer.message.call_args.args[0]
+            self.assertEqual(mailer.message.call_args.kwargs, {"expiry": True})
+            # The alert names the next scheduled release, hours ahead of it.
+            self.assertIsNotNone(occurrence)
+            self.outcome("sign_in_required", alert="suppressed")
+            self.assertEqual(mailer.send.call_count, 1)
+        # A replaced session is a new generation, so the next expiry can alert again.
+        write_json(self.session, self.updated)
+        with patch.object(parking_session, "RenewalMail", return_value=Mock()) as fresh:
+            self.outcome("sign_in_required", alert="sent")
+            fresh.assert_called_once()
+
+    def test_no_alert_detects_expiry_without_sending_mail(self):
+        write_json(self.session, self.original)
+        self.visit.side_effect = SignInRequired
+        with patch.object(parking_session, "RenewalMail", side_effect=AssertionError("must not mail")):
+            self.outcome("sign_in_required", args=("--no-alert",))
 
     def test_a_phone_sign_in_during_a_visit_wins(self):
         write_json(self.session, self.original)

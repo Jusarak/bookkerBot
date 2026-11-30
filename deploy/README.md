@@ -3,10 +3,11 @@
 The booking worker runs as `marcos` on the `debian-server-hk` host. It follows
 the finAnalyser service convention of a oneshot, a separate calendar timer and
 JSON diagnostics in journald. The booking worker opens outbound connections and
-systemd owns the wake-up. Each run closes its Playwright context and browser.
-The service has a three-minute hard limit, followed by at most five seconds for
-termination of its process group. This includes bounded time for Bookings
-readback after a submission.
+systemd owns the wake-up. One run opens one browser per concurrent attempt and
+closes every Playwright context and browser before it exits. The service has a
+six-minute hard limit, followed by at most five seconds for termination of its
+process group. That covers the warm-up, the release window, bounded Bookings
+readback after each submission and the cancellation of any duplicate.
 
 ## Phone sign-in and session keepalive
 
@@ -53,9 +54,57 @@ systemctl --user list-timers bookker-keepalive.timer
 ```
 
 `active` and `refreshed` mean the check reached Bookings.
-`awaiting_sign_in` and `sign_in_required` mean the phone needs to sign in.
+`awaiting_sign_in` and `sign_in_required` mean the phone needs to sign in, and
+`sign_in_required` also carries an `alert` result for the mail it sent.
 `check_failed` preserves the saved session and retries on the next timer.
 To stop the checks, run `systemctl --user disable --now bookker-keepalive.timer`.
+
+### Never signing in at dawn
+
+Nothing has to happen at the release instant by hand. The release worker uses
+the saved session, and the keepalive timer visits Bookings every 30 minutes and
+stores whatever refreshed session data Bookker returns, so an actively used
+session normally stays valid on its own.
+
+The part that used to be a trap was *when* you found out it had expired. The
+keepalive now sends the renewal mail the moment it first sees a sign-in
+redirect, naming the next scheduled release, so the alert arrives hours or days
+ahead of a 07:00 release instead of at 07:00. The alert is claimed once per
+installed session, so a session that stays expired does not mail you every 30
+minutes, and a renewal makes the next expiry alertable again. The journal line
+carries both the check outcome and the `alert` result.
+
+For the user timer to send mail, put the SMTP settings in
+`~/.config/bookker/phone.env` alongside the renewal URL, because that unit does
+not read the root-owned `/etc/bookker-parking.env`. Use
+`--no-alert` to detect expiry without mailing.
+
+```sh
+systemctl --user start bookker-keepalive.service
+journalctl --user -u bookker-keepalive.service -n 5 --no-pager -o cat
+```
+
+Ways to make the sign-in itself rarer or shorter, in the order worth trying:
+
+1. Keep the keepalive timer enabled. A session that is used never goes idle,
+   and this is what actually removes the dawn problem.
+2. Have the saved Microsoft credential type the email and password, so only the
+   second factor is manual. That is already set up below.
+3. Ask whoever administers your tenant about the sign-in frequency for this app
+   and about registering this host's browser profile as a known device. In
+   Entra ID, a persistent browser session or a longer sign-in frequency on a
+   conditional access policy is the supported way to re-prompt less often, and
+   it is set by policy rather than worked around on the client.
+4. If the account offers a code-based authenticator rather than only push, a
+   code can be generated without reaching for the phone. Be deliberate about
+   this one: a code seed stored on the same host that holds the session means
+   both factors live in one place, which is no longer two-factor in any real
+   sense, and many organizations' policies forbid it. It is your account, so it
+   is your call, but prefer options 1 to 3 first.
+
+Browser-local passkeys cannot help here: they are bound to the phone's own
+browser, while sign-in happens in the server's Chromium. If the provider
+insists on one, use another method the account offers.
 
 ### Start sign-in with a saved Microsoft work login
 
@@ -83,6 +132,75 @@ requests, then tap **Verify and save** when Bookker opens. If the provider
 uses a different site or presents an unfamiliar step, the phone shows that
 screen for manual sign-in. The recurring keepalive uses the saved session.
 
+## Concurrent release attempts
+
+Bookker exposes next week's inventory only at the release instant, so the worker
+does not search for a free space and hope. It posts reservations straight to the
+API the web app itself uses, one request per parking slot, every request leaving
+the browser in the same turn of its event loop.
+
+During warm-up one page resolves everything the requests need, none of it
+date-dependent: the building, floor and parking subcategory from
+`/api/v1/users/me/resourceswithaccess`, the validated vehicle from
+`/api/v1/parkings/vehicles`, the floor's slot list from
+`/api/v1/buildings/{building}/floors/{floor}/resources`, and the whole-day
+window from the building's `parkingRule.shifts`. It copies the `app-version`,
+`user-access-token`, `user-language` and `x-csrf-token` headers from a request
+the app makes, so the calls are indistinguishable from the app's own. It also
+reads the account's reservations for the target date and exits `already_booked`
+without posting if one exists. The durable intent is written here, before
+release, so the burst itself costs no disk.
+
+At the release instant the worker posts
+`POST /api/v1/parkings/bookings/manual` once per slot, with the body the app
+sends: `buildingId`, `floorId`, `subcategoryId`, a single `bookingDays` entry
+spanning the whole day, `vehicleId`, and one `slotSelected.id` per request.
+There is no availability call in the path, because a slot that is gone simply
+refuses. Compared with driving the results list this removes the search, the
+loading wait, the list render, the row click and the review step.
+
+Slots go out in a deliberate order: the numbers in `preferred_slots` first, in
+that order, then every remaining slot ascending. Bookker returns its inventory
+in an arbitrary order, so the worker always sorts it. Requests leave in batches
+of `batch`, each batch dispatched in a single turn of the event loop, and
+**batches follow one another with no delay at all**. The only thing that stops
+the sequence early is Bookker answering one request cleanly, because every extra
+acceptance is a reservation that then has to be deleted. A batch that is wholly
+refused is followed immediately by the next. The per-request abort ceiling is
+two seconds and is never a wait: Bookker answered a create in roughly 150 ms,
+and the ceiling exists only so one hung request cannot hold up the next batch.
+
+**Bookker signals refusal with HTTP 200 and a `"<code>-<NAME>"` message**, so a
+status code never means a reservation exists. The worker classifies `4036`
+(`INVALID_USER_MAX_PARKING_BOOKING`, this account's own daily cap) as
+`already_booked`, and `4001` (`RESOURCE_ALREADY_HAS_BOOKING`, somebody else
+holds that slot) along with `4030` and `4032`-`4035` as `unavailable`. It then
+settles what actually exists by reading `/api/v2/user/bookings` and matching
+slot ids. A request Bookker accepted but does not list stays `unknown`. Note
+that `rangeEndDate` on that endpoint is exclusive, so the worker always asks
+past the target date.
+
+The building's `parkingRule` caps parking at `maxParkingBooking.timePeriodMs`
+per day, 20 hours on NEWTON, and a whole day is 16, so a second whole-day
+reservation should be refused. Posting a batch at once races that check: in the
+live runs of 2026-11-30, eight of ten and then three of seven concurrent
+requests were accepted and listed. That is why the worker keeps the lowest-numbered reservation and
+deletes the rest with `DELETE /api/v2/bookings/{id}`, the same call the app's
+own cancel button makes. `duplicates_observed` names the reservation kept and
+those being deleted, and one `duplicate_released` line follows each. A duplicate
+it cannot confirm as deleted appears as `duplicates_pending` on the exit line
+and fails the oneshot, so remove it by hand with `run_bookker.py cancel`. Use
+`--keep-duplicates` to leave every accepted reservation in place.
+
+Each run writes `<target>.burst-result.json` beside the intent, mode `0600`,
+holding the slot names, reservation ids, per-request latency and Bookker's own
+answer for anything it refused. The journal keeps counts only, so space names
+and reservation ids stay out of the log.
+
+`--browser` on `live-test`, or `direct=False` in the schedule, selects the older
+path that drives the results list with one browser per attempt. It is slower and
+needs far more memory; keep it only as a fallback if Bookker changes its API.
+
 ## Schedule and settings
 
 Edit `PRODUCTION` in [`parking_schedule.py`](../parking_schedule.py). Set all
@@ -95,11 +213,39 @@ four choices before installation.
 - `building` and `floor` are the exact labels for the recurring reservation.
   Confirm those preferences on the account. `NEWTON` and `Parking Torres
   Quevedo` are example labels.
+- `fanout` is the total number of reservation requests, from `1` through `40`.
+  It defaults to `40`, which means every slot on the floor; Parking Superficie C
+  has 28, numbered `08` through `35`. The `resolved` journal line reports
+  `floor_slots` for the floor you configured.
+- `batch` is how many go out together, default `7`. Batches follow with no
+  delay and stop as soon as one is accepted, so this is the blast radius of one
+  release, not a throttle. A larger batch improves the odds of winning the race
+  and produces more duplicates to delete.
+- `preferred_slots` are the slot numbers to ask for first, in that order,
+  default `(8, 9, 10, 11, 12)`. Everything else follows ascending.
+- `direct` stays `True` to post to Bookker's API. Set it to `False` only to fall
+  back to driving the results list, which also caps `fanout` at `10`.
 
-The checked-in production choices leave the worker disabled. The worker takes
-the target date from the intended Madrid release date plus seven calendar days,
-including when the timer wakes on the previous day. The wake is 60 elapsed
-seconds before release. The window for starting and dispatching a submission
+The checked-in policy books **Tuesdays and Thursdays** with a `07:00:00` Madrid
+release. Change `parking_weekdays` for other days and regenerate the timer.
+Installing and enabling the timer is still a separate, operator-run step: until
+you do, nothing fires on its own.
+
+The worker takes the target date from the intended Madrid release date plus seven calendar days,
+including when the timer wakes on the previous day. Bookker's own
+`parkingRule.maximumAdvance` is exactly seven days, which this matches.
+
+In direct mode the wake is 60 elapsed seconds before release whatever the
+fan-out, because one page resolves everything and one browser posts every
+request. Warm-up took under four seconds in the live runs. The browser fallback
+instead wakes 12 elapsed seconds per attempt, never less than 60, and needs
+roughly 300-400 MB per attempt. Regenerate and reinstall the timer whenever the
+wake changes, and check a dry run on the host first: it warms up and reads
+release-time availability without posting anything.
+
+```sh
+sudo -u marcos .venv/bin/python -B parking_release.py run --dry-run
+``` The window for starting and dispatching a submission
 closes 60 elapsed seconds after release. A stale wake exits before starting
 Playwright. The timer uses a 1 µs accuracy setting, zero randomized delay and
 no persistence. The worker also checks the wall clock before each dispatch.
@@ -344,14 +490,24 @@ pgrep -af '[p]arking_release.py run'
 ```
 
 Between runs `MainPID=0` and `pgrep` produces no matches. `wake` records actual
-process entry, `prepared` marks completion of read-only warm-up, `date_dispatch`
-marks the exact-date action, and `refresh_dispatch` marks the fresh space
-search. `form_refresh_dispatch` appears if the warmed calendar still has a
+process entry, the number of requests and the `mode`. In direct mode `resolved`
+records the identifiers found during warm-up, `prepared` marks the end of
+warm-up, `release_open` the release instant, `burst_dispatch` the instant every
+reservation was posted, `burst_returned` the answers with `dispatch_spread_ms`
+and `burst_ms`, and `readback` how many Bookker then listed. In the browser
+fallback every line carries its `attempt` number instead, with `date_dispatch`
+and `refresh_dispatch` per attempt. `form_refresh_dispatch` appears if the warmed calendar still has a
 stale horizon and the worker reloads it once in the same browser context.
 `submit_dispatch` and any `final_submit_dispatch` are timestamps at the local
-Playwright call. `confirmation_observed` records the local observation from
-reloaded Bookings. Subtract the planned offset of −60000 ms from the `wake`
-offset to measure worker startup delay. Subtract `submit_dispatch` from
+Playwright call in the browser fallback, where `confirmation_observed` records
+the observation from reloaded Bookings and `attempt_exit` each attempt's
+outcome. The exit line adds the request count, a count of `outcomes`, the
+`confirmed` requests, the one `kept`, the `released` duplicates and the
+`receipt` filename. In direct mode read `dispatch_spread_ms` to see how tightly
+the requests left the host: it was 15.8 ms for ten requests in the live run, and
+a much larger spread means the host was starved at the release instant. Subtract
+the planned wake offset, −60000 ms in direct mode, from the `wake` offset to
+measure worker startup delay. Subtract `submit_dispatch` from
 `confirmation_observed` to measure the elapsed time to local verification,
 including Bookker and UI/readback latency. The remote confirmation time and
 availability of any particular space depend on Bookker.
@@ -370,6 +526,107 @@ worker exits `uncertain` when the readback is inconclusive and retains the same
 intent for review. `error` and `uncertain` produce a failed oneshot result.
 If Bookker asks for sign-in during readback, the worker also logs
 `expiry_alert` and uses the normal one-alert-per-session policy.
+
+## Live test on one chosen release
+
+`live-test` runs the same worker against one operator-chosen release instant
+without touching `PRODUCTION`, so the recurring timer stays disabled. The target
+parking date is still the release date plus seven calendar days. Pick a release
+the floor is likely to be empty for, so every attempt can win a space and the
+duplicate reconciliation actually runs. Without `--confirm` the attempts stop at
+the reviewed form and submit nothing.
+
+`--state-dir` must be the directory that holds `session.json`, normally the
+production state directory. This test's intents are keyed by its own target
+date, so they do not collide with a production run.
+
+The worked example below is the planned Saturday 2026-12-05 test: a 07:00:00
+Madrid release on NEWTON / Parking Superficie C, targeting Saturday 2026-12-12,
+submitting for real and keeping one reservation. Replace the instant and
+location for any other release.
+
+Print the instants first and check them against Bookker's real release time.
+
+```sh
+cd /home/marcos/workspace/code/bookkerBot
+sudo -u marcos .venv/bin/python -B parking_release.py live-test --plan --confirm \
+  --at 2026-12-05T07:00:00 --building NEWTON --floor 'Parking Superficie C' \
+  --state-dir /var/lib/bookker-parking
+```
+
+```json
+{"event": "live_test_plan", "requests": 10, "mode": "direct",
+ "wake_at": "2026-12-05T06:59:00+01:00", "release_at": "2026-12-05T07:00:00+01:00",
+ "close_at": "2026-12-05T07:01:00+01:00", "target_date": "2026-12-12",
+ "submits": true, "keep_duplicates": false}
+```
+
+Confirm the saved session is valid first, because an expired session exits as
+`auth_required` without posting anything.
+
+```sh
+systemctl --user start bookker-keepalive.service
+journalctl --user -u bookker-keepalive.service -n 5 --no-pager -o cat
+```
+
+The worker has to be running before the release instant, so a one-shot user
+timer wakes it a few seconds after the printed `wake_at`. Starting before the
+warm-up window opens exits `missed`, so the timer fires at 06:59:05 for a
+06:59:00 wake.
+[`bookker-livetest.service`](user/bookker-livetest.service) carries the instant
+and location in its `ExecStart`, and
+[`bookker-livetest.timer`](user/bookker-livetest.timer) carries the matching
+`OnCalendar`. Edit both together for a different release. The service stops the
+keepalive timer while it runs, so the session check cannot open an eleventh
+browser at the release instant, and starts it again on exit. It reads no
+`/etc/bookker-parking.env`, so an expired session logs `expiry_alert` with
+`unconfigured` instead of sending mail. Lingering is already enabled, so the
+timer fires without an active login.
+
+```sh
+cd /home/marcos/workspace/code/bookkerBot
+systemd-analyze verify deploy/user/bookker-livetest.service
+systemd-analyze calendar --iterations=1 'Sat 2026-12-05 06:59:05 Europe/Madrid'
+install -m 0644 deploy/user/bookker-livetest.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now bookker-livetest.timer
+systemctl --user list-timers --all bookker-livetest.timer
+```
+
+Starting the service by hand outside its window checks the unit's paths and
+arguments without opening a browser: it exits `missed` with status 0.
+
+```sh
+systemctl --user start bookker-livetest.service
+journalctl --user -u bookker-livetest.service -n 10 --no-pager -o cat
+```
+
+To call the test off, disable the timer before the release instant.
+
+```sh
+systemctl --user disable --now bookker-livetest.timer
+```
+
+Read the result afterwards and check the kept reservation in Bookker. Read
+`dispatch_spread_ms` for how tightly the requests left the host and
+`burst_ms` for Bookker's own answer time. `duplicates_observed` and each
+`duplicate_released` line show what the worker deleted, and
+`<target>.burst-result.json` holds the per-request detail including the slot
+names and Bookker's answer for anything refused. Add `--keep-duplicates`
+instead if you would rather inspect every accepted reservation and remove the
+extras yourself with `run_bookker.py cancel`.
+
+```sh
+journalctl --user -u bookker-livetest.service -n 200 --no-pager -o cat
+ls -l /var/lib/bookker-parking/
+systemctl --user disable bookker-livetest.timer
+```
+
+Remove this test's intents and cancellation claims once Bookings matches the
+expected single reservation. Superficie C offered 07:00-14:00 and 14:00-23:00 on
+2026-11-21, and this test is the first check of what it offers on another
+Saturday. If Bookker shows a different shift layout, the attempts exit as
+`unavailable` without submitting rather than booking a partial day.
 
 ## Disable and roll back
 
@@ -404,6 +661,8 @@ workflow for a separately authorized cancellation in Bookker.
 ```sh
 make offline-parking-tests offline-release-tests offline-renewal-tests offline-release-trace
 python3 -B parking_release.py timer --example
+python3 -B parking_release.py live-test --plan --at 2026-12-05T00:00:30 \
+  --building NEWTON --floor 'Parking Torres Quevedo' --state-dir /var/lib/bookker-parking
 systemd-analyze calendar --base-time='2026-11-22 22:00:00 UTC' \
   'Wed,Sun *-*-* 23:59:30 Europe/Madrid'
 ```
@@ -436,6 +695,48 @@ the first click, when its control becomes enabled. The durable final
 confirmation claim exists at the click. The expiry-on-readback fixture keeps
 the intent and returns `uncertain` with a failing exit status, sending one
 synthetic alert across two attempts.
+
+`test_parking_api` covers the direct path offline with a synthetic Bookker: the
+whole-day window reproduces the exact millisecond pair Bookker's own web app
+sent for 2026-12-07 and holds 07:00-23:00 local across both Madrid transitions;
+the create body is asserted field by field against the app's `createManual`
+shape; refusals arriving as HTTP 200 with `4036` or `4030` are classified
+without ever being mistaken for success; a clean answer that Bookker does not
+then list stays `unknown`; the `rangeEndDate` exclusivity is asserted on every
+readback. Orchestration cases cover ten requests posted in one turn with four
+accepted and three deleted, an existing reservation stopping the run before any
+post, every request refused by quota, a failed deletion reporting
+`duplicates_pending`, `--keep-duplicates`, a dry run that reads availability and
+posts nothing, and a wake outside the window. The fixture also asserts the
+journal never contains the access token, the CSRF token or a space name.
+
+Live findings from 2026-11-30 on this account, which fixtures cannot show.
+Warm-up resolved all 28 slots and every identifier in under four seconds, and
+`release_open` landed 0.28-0.31 ms after the release instant. An unbatched run
+of ten left the host within 15.8 ms with all answers back in 262.8 ms, and eight
+were accepted and listed despite the 20-hour daily cap. A batched run of seven,
+preferring slots `08`-`12`, left within 11.8 ms with all answers back in
+192.4 ms: `08`, `09` and `14` were accepted, `10`-`13` came back
+`4001-RESOURCE_ALREADY_HAS_BOOKING` because other people held them, no further
+batch was needed, `08` was kept and the other two deleted in about 420 ms each.
+A single create answers in roughly 150 ms. The worker exited `confirmed` 1.2 s
+after the release instant.
+
+The concurrent fixture runs `parking_release.py run` with a ten-attempt example
+schedule, one synthetic browser and clock per attempt, and a synthetic
+cancellation transport. Each attempt blocks at a barrier after its release gate,
+so the fixture fails unless all ten reach the release instant at the same time.
+Replacing the coordinator with a sequential loop fails six of its seven cases
+and takes 120 seconds instead of 0.5. In the fixture all ten attempts recorded `date_dispatch` at 0 ms
+and `submit_dispatch` at +58 ms, saved ten distinct spaces to ten
+`attempt-NN.intent.json` files, and verified their own reservation from a
+reloaded Bookings list that also contained the other nine. The worker then kept
+attempt `0` and released the other nine. Other cases cover a floor with fewer
+spaces than attempts, Bookker accepting only one attempt, a duplicate whose
+cancellation stays unverified and fails the oneshot, `--keep-duplicates`, and an
+expired session that alerts once for the whole fan-out. The offsets are
+synthetic; real browser, disk and network overhead and the actual spread between
+attempts can only be read from the host journal.
 
 The phone fixture runs the renewal entry point, dispatches HTTP requests
 through the production handler and substitutes a local identity provider and

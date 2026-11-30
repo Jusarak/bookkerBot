@@ -942,7 +942,8 @@ class ParkingForm:
         # Bookker can render the shift group while it is still loading the day.
         visible(self.page.locator(BOOKING_LOADING)).first.wait_for(state="hidden", timeout=self.wait_timeout(5000))
 
-    def select_space(self, building, floor, span, spot_name, spot_id, *, require_material=False, on_dispatch=None):
+    def select_space(self, building, floor, span, spot_name, spot_id, *, require_material=False,
+                     on_dispatch=None, rank=0):
         random_booking = visible(self.page.get_by_role(
             "switch", name=re.compile(r"random (?:parking )?space|plaza aleatoria", re.I)
         ))
@@ -1029,12 +1030,13 @@ class ParkingForm:
         material_rows = row_locator.all()
         if material_rows:
             return self.select_material_space(material_rows, building, floor, span, spot_name, spot_id,
-                                              settle=on_dispatch is None)
+                                              settle=on_dispatch is None, rank=rank)
         if require_material:
             raise BookingProblem("Bookker did not show a readable list of named parking resources.",
                                  "Check the parking results list for named spaces with location and hours.")
         rows = rows.all()
         unknown_availability = False
+        passed = 0
         for row in rows:
             text = row.inner_text(**self.wait_options())
             status = row.get_attribute("data-available", **self.wait_options())
@@ -1060,6 +1062,10 @@ class ParkingForm:
                 continue
             if spot_id and row.get_attribute("data-id", **self.wait_options()) != spot_id and name != spot_id:
                 continue
+            if passed < rank:
+                # A concurrent attempt owns this rank. Leave it and take the next space.
+                passed += 1
+                continue
             choose = visible(row.get_by_role("button", name=re.compile(r"^(?:Select|Seleccionar)$", re.I)))
             name_cell = self.label(name, row)
             if choose.count() == 1:
@@ -1073,7 +1079,7 @@ class ParkingForm:
             if on_dispatch is None:
                 self.settled()
             return SpaceChoice(name)
-        if rows and not unknown_availability:
+        if (rows and not unknown_availability) or passed:
             return None
         raise BookingProblem("Bookker did not expose a verifiable list of available parking spaces.")
 
@@ -1082,8 +1088,9 @@ class ParkingForm:
             self.page.get_by_role("row").filter(has_not=self.page.get_by_role("columnheader"))
         ).or_(self.page.get_by_role("listitem"))
 
-    def select_material_space(self, rows, building, floor, span, spot_name, spot_id, *, settle=True):
+    def select_material_space(self, rows, building, floor, span, spot_name, spot_id, *, settle=True, rank=0):
         unreadable = False
+        passed = 0
         for row in rows:
             text = row.inner_text(**self.wait_options())
             if row.get_attribute("data-available", **self.wait_options()) == "false" or UNAVAILABLE_SPACE.search(text):
@@ -1120,13 +1127,17 @@ class ParkingForm:
                 name,
             ):
                 continue
+            if passed < rank:
+                # A concurrent attempt owns this rank. Leave it and take the next space.
+                passed += 1
+                continue
             with self.parking_step("The named parking resource could not be opened for review.",
                                    "Check the named resource in the Bookker parking results list."):
                 choose.click(timeout=self.wait_timeout(10_000))
                 if settle:
                     self.settled()
             return SpaceChoice(name, material=True)
-        if unreadable:
+        if unreadable and not passed:
             raise BookingProblem("Bookker showed parking rows without readable names, controls or hours.",
                                  "Check the named spaces and their availability in the Bookker list.")
         return None
@@ -1853,7 +1864,7 @@ def observe_submit(form, submit, before, *, watch_final, dispatch=None, verify_p
 
 
 def book_parking(client, *, building, floor, from_date, whole_day, spot_name, spot_id,
-                 confirm_click, submission_state, result_file, on_date=None, release=None):
+                 confirm_click, submission_state, result_file, on_date=None, release=None, rank=0):
     if not whole_day or not building or not floor:
         return outcome("blocked", "Whole-day parking needs an explicit building and floor.",
                        "Rerun with --whole-day, --building and --floor.")
@@ -2023,11 +2034,16 @@ def book_parking(client, *, building, floor, from_date, whole_day, spot_name, sp
             if on_date:
                 form.check_date(day)
             choice = form.select_space(building, floor, span, spot_name, spot_id,
-                                       require_material=bool(expected_shifts) or is_surface, **dispatch)
+                                       require_material=bool(expected_shifts) or is_surface, rank=rank, **dispatch)
             if choice is None:
                 if on_date:
-                    reason = ("The saved space was unavailable for the full interval on the requested date." if pending
-                              else "No parking space covered the full interval on the requested date.")
+                    if pending:
+                        reason = "The saved space was unavailable for the full interval on the requested date."
+                    elif rank:
+                        reason = (f"Fewer than {rank + 1} parking spaces covered the full interval on the "
+                                  "requested date.")
+                    else:
+                        reason = "No parking space covered the full interval on the requested date."
                     return outcome("unknown" if pending else "unavailable", reason,
                                    "Check availability for the full interval and requested location in Bookker.")
                 continue

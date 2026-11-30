@@ -4,14 +4,17 @@ import argparse
 import fcntl
 import json
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from bookker_bot import BookkerClient
-from parking_booking import BookingProblem, ReleaseClosed, book_parking
+from parking_fanout import ReleaseWindow, direct_release, release_duplicates, run_attempts, summarize
 from parking_notify import RenewalMail, alert_expiry, session_generation
-from parking_schedule import EXAMPLE, PRODUCTION, WARMUP, ZONE, render_timer
+from parking_schedule import (
+    DEFAULT_FANOUT, EXAMPLE, MAX_FANOUT, PRODUCTION, Schedule, ZONE, render_timer,
+)
 
 
 class WallClock:
@@ -29,83 +32,27 @@ def journal(record):
     print(json.dumps(record, ensure_ascii=False), flush=True)
 
 
-class ReleaseWindow:
-    def __init__(self, occurrence, clock, emit):
-        self.occurrence = occurrence
-        self.clock = clock
-        self.emit = emit
-
-    @property
-    def local_today(self):
-        return self.clock.now().astimezone(ZONE).date()
-
-    def note(self, event, *, at=None, **fields):
-        at = at if at is not None else self.clock.now()
-        release = self.occurrence.release
-        self.emit({"event": event, "at": at.isoformat(timespec="microseconds"),
-                   "release_at": release.astimezone(ZONE).isoformat(),
-                   "target_date": self.occurrence.target.isoformat(),
-                   "offset_ms": round((at - release).total_seconds() * 1000, 3), **fields})
-
-    def wait(self):
-        at = self.clock.now()
-        self.note("prepared", at=at)
-        seconds = (self.occurrence.release - at).total_seconds()
-        if seconds > WARMUP.total_seconds():
-            raise ReleaseClosed
-        if seconds > 0:
-            self.clock.sleep(seconds)
-        self.dispatch("release_open")
-
-    def remaining(self, *, at=None):
-        at = at if at is not None else self.clock.now()
-        if at < self.occurrence.release:
-            raise ReleaseClosed
-        return self.preparation_remaining(at=at)
-
-    def preparation_remaining(self, *, at=None):
-        at = at if at is not None else self.clock.now()
-        seconds = (self.occurrence.close - at).total_seconds()
-        if seconds <= 0:
-            raise ReleaseClosed
-        return seconds
-
-    def closed(self):
-        return self.clock.now() >= self.occurrence.close
-
-    def readback_budget(self):
-        deadline = self.clock.monotonic() + 20
-
-        def remaining():
-            seconds = deadline - self.clock.monotonic()
-            if seconds <= 0:
-                raise BookingProblem("Reloaded Bookings could not be verified within the readback limit.")
-            return seconds
-
-        return remaining
-
-    def dispatch(self, event):
-        at = self.clock.now()
-        milliseconds = min(5000, int(self.remaining(at=at) * 1000))
-        if milliseconds < 1:
-            raise ReleaseClosed
-        self.note(event, at=at)
-        return milliseconds
-
-
-def run_release(schedule, clock, state, make_client, emit, *, dry_run):
+def run_release(schedule, clock, state, make_client, emit, *, dry_run, keep_duplicates=False):
     if not schedule.enabled:
         emit({"event": "exit", "outcome": "disabled", "reason": "Production release settings are incomplete."})
-        return "disabled"
+        return "disabled", {}
     at = clock.now()
     occurrence = schedule.active(at)
     if occurrence is None:
         emit({"event": "exit", "at": at.isoformat(), "outcome": "missed",
               "reason": "No selected Madrid release is in its warm-up or late-start window."})
-        return "missed"
+        return "missed", {}
 
-    window = ReleaseWindow(occurrence, clock, emit)
-    window.note("wake", at=at, dry_run=dry_run)
+    lock_emit = threading.Lock()
+
+    def record(line):
+        # Concurrent attempts share one journal stream.
+        with lock_emit:
+            emit(line)
+
+    window = ReleaseWindow(occurrence, clock, record)
+    window.note("wake", at=at, dry_run=dry_run, requests=schedule.fanout,
+                mode="direct" if schedule.direct else "browser")
     target = occurrence.target.isoformat()
     try:
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -115,40 +62,64 @@ def run_release(schedule, clock, state, make_client, emit, *, dry_run):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 window.note("exit", outcome="competing", reason="A worker already owns this target date.")
-                return "competing"
+                return "competing", {}
             session = state / "session.json"
             generation = session_generation(session)
-            client = make_client(session)
-            try:
-                result = book_parking(
-                    client, building=schedule.building, floor=schedule.floor, from_date=None,
-                    on_date=occurrence.target, whole_day=True, spot_name=None, spot_id=None,
-                    confirm_click=not dry_run, submission_state=state / f"{target}.intent.json",
-                    result_file=None, release=window,
+            if schedule.direct:
+                status, message, detail = direct_release(
+                    schedule, occurrence, state, clock, lambda: make_client(session), record,
+                    dry_run=dry_run, keep_duplicates=keep_duplicates,
                 )
-                if result["outcome"] == "confirmed":
-                    window.note("confirmation_observed", reconciled=bool(result.get("reconciled")))
-            finally:
-                client.close()
-            status = {"blocked": "error", "unknown": "uncertain"}.get(result["outcome"], result["outcome"])
-            if result.get("dry_run"):
-                status = "preview"
-            message = result.get("reason", "Reloaded Bookings verified the reservation.")
-            if (status == "auth_required" or result.get("session_expired")) and not dry_run:
+                expired = bool(detail.pop("session_expired", False))
+            else:
+                attempts = run_attempts(schedule, occurrence, state, WallClock,
+                                        lambda: make_client(session), record, dry_run=dry_run)
+                released, unresolved = [], []
+                if not keep_duplicates:
+                    released, unresolved = release_duplicates(attempts, state, lambda: make_client(session),
+                                                              record, window=window)
+                status, message, detail = summarize(attempts, released=released, unresolved=unresolved)
+                expired = any(attempt.result.get("session_expired") for attempt in attempts)
+            if (status == "auth_required" or expired) and not dry_run:
                 try:
                     notice = alert_expiry(session, generation, occurrence, RenewalMail)
                 except OSError:
                     notice = "state_error"
                 window.note("expiry_alert", outcome=notice)
     except Exception:
-        status, message = "error", "The worker could not access its local state or browser runtime."
-    window.note("exit", outcome=status, reason=message)
-    return status
+        status, message, detail = "error", "The worker could not access its local state or browser runtime.", {}
+    window.note("exit", outcome=status, reason=message, **detail)
+    return status, detail
 
 
 def make_bookker_client(session):
     return BookkerClient(base_url=os.environ.get("BOOKKER_URL", "https://webapp.bookkercorp.com/"),
                          auth_state_path=session, channel=os.environ.get("PLAYWRIGHT_CHANNEL") or None)
+
+
+def exit_code(status, detail):
+    # A reservation the operator still has to cancel also fails the oneshot.
+    return int(status in {"error", "uncertain"} or bool(detail.get("duplicates_pending")))
+
+
+def madrid_moment(value):
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("use YYYY-MM-DDTHH:MM:SS in Europe/Madrid local time")
+    if moment.tzinfo or moment.microsecond:
+        raise argparse.ArgumentTypeError("use a Madrid wall time without an offset, at whole-second precision")
+    return moment
+
+
+def one_off(args, parser):
+    """Build a single-occurrence policy for an operator-run live test."""
+    schedule = Schedule(args.at.time(), (args.at.date().weekday(),), args.building, args.floor,
+                        fanout=args.fanout, direct=not args.browser)
+    occurrence = schedule.occurrence(args.at.date())
+    if occurrence is None:
+        parser.error("That Madrid wall time does not exist on that date. Choose another instant.")
+    return schedule, occurrence
 
 
 def main(argv=None):
@@ -157,6 +128,24 @@ def main(argv=None):
     run = commands.add_parser("run", help="Run once within the current production release window")
     run.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"))
     run.add_argument("--dry-run", action="store_true", help="Verify the final selection without submitting")
+    run.add_argument("--keep-duplicates", action="store_true",
+                     help="Leave every accepted reservation in place instead of keeping one")
+    live = commands.add_parser("live-test", help="Run one operator-chosen release instant against real Bookker")
+    live.add_argument("--at", type=madrid_moment, required=True, metavar="YYYY-MM-DDTHH:MM:SS",
+                      help="The Madrid release instant to target. The parking date is seven days later.")
+    live.add_argument("--building", required=True)
+    live.add_argument("--floor", required=True)
+    live.add_argument("--fanout", type=int, default=DEFAULT_FANOUT, choices=range(1, MAX_FANOUT + 1),
+                      metavar=f"1-{MAX_FANOUT}", help="Concurrent reservation requests, one per slot")
+    live.add_argument("--browser", action="store_true",
+                      help="Use the slower results-list fallback instead of Bookker's API")
+    live.add_argument("--state-dir", type=Path, required=True,
+                      help="State directory holding session.json, normally /var/lib/bookker-parking")
+    live.add_argument("--confirm", action="store_true",
+                      help="Submit for real. Without it the attempts stop at the reviewed form.")
+    live.add_argument("--keep-duplicates", action="store_true",
+                      help="Leave every accepted reservation in place for inspection")
+    live.add_argument("--plan", action="store_true", help="Print the wake, release and target instants and exit")
     timer = commands.add_parser("timer", help="Render a systemd calendar timer")
     timer.add_argument("--example", action="store_true", help="Render a sample timer for offline inspection")
     commands.add_parser("notification-test", help="Send a test email without opening Bookker")
@@ -177,8 +166,21 @@ def main(argv=None):
             return 1
         journal({"event": "notification_test", "outcome": "sent"})
         return 0
-    status = run_release(PRODUCTION, WallClock(), args.state_dir, make_bookker_client, journal, dry_run=args.dry_run)
-    return int(status in {"error", "uncertain"})
+    if args.command == "live-test":
+        schedule, occurrence = one_off(args, parser)
+        if args.plan:
+            journal({"event": "live_test_plan", "requests": schedule.fanout,
+                     "mode": "direct" if schedule.direct else "browser",
+                     "wake_at": occurrence.wake.astimezone(ZONE).isoformat(),
+                     "release_at": occurrence.release.astimezone(ZONE).isoformat(),
+                     "close_at": occurrence.close.astimezone(ZONE).isoformat(),
+                     "target_date": occurrence.target.isoformat(),
+                     "submits": bool(args.confirm), "keep_duplicates": bool(args.keep_duplicates)})
+            return 0
+        return exit_code(*run_release(schedule, WallClock(), args.state_dir, make_bookker_client, journal,
+                                     dry_run=not args.confirm, keep_duplicates=args.keep_duplicates))
+    return exit_code(*run_release(PRODUCTION, WallClock(), args.state_dir, make_bookker_client, journal,
+                                  dry_run=args.dry_run, keep_duplicates=args.keep_duplicates))
 
 
 if __name__ == "__main__":

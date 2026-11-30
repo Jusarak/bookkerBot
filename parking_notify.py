@@ -33,7 +33,7 @@ class RenewalMail:
             raise ValueError("Incomplete SMTP settings")
         self.link = renewal_origin() + "/"
 
-    def message(self, occurrence=None):
+    def message(self, occurrence=None, *, expiry=False):
         mail = EmailMessage()
         mail["From"] = self.sender
         mail["To"] = self.recipient
@@ -43,6 +43,10 @@ class RenewalMail:
             mail["Subject"] = f"Bookker sign-in needed for parking on {occurrence.target}"
             window = (f"Bookker parking for {occurrence.target} needs sign-in.\n"
                       f"Release window: {release:%Y-%m-%d %H:%M:%S %Z} through {close:%Y-%m-%d %H:%M:%S %Z}.")
+        elif expiry:
+            mail["Subject"] = "Bookker sign-in needed"
+            window = ("The saved Bookker session needs sign-in.\n"
+                      "No parking release is scheduled yet, so renew before enabling one.")
         else:
             mail["Subject"] = "Bookker renewal notification test"
             window = "This tests delivery of the Bookker parking renewal link."
@@ -71,9 +75,10 @@ def alert_expiry(session, generation, occurrence, make_mail):
         return "session_replaced"
     try:
         mailer = make_mail()
-        message = mailer.message(occurrence)
+        message = mailer.message(occurrence, expiry=True)
     except (KeyError, ValueError):
         return "unconfigured"
+    # One alert per installed session, whichever worker notices the expiry first.
     claim = session.parent / f"expiry-{generation}.json"
     try:
         # Claim before SMTP so concurrent workers and interrupted sends cannot duplicate an alert.

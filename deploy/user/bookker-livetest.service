@@ -1,0 +1,20 @@
+[Unit]
+Description=Bookker concurrent release live test
+Documentation=file:%h/workspace/code/bookkerBot/deploy/README.md
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/workspace/code/bookkerBot
+EnvironmentFile=-%h/.config/bookker/phone.env
+# Keep the session keepalive from opening an eleventh browser during the test.
+ExecStartPre=-/usr/bin/systemctl --user stop bookker-keepalive.timer
+ExecStart=%h/workspace/code/bookkerBot/.venv/bin/python -B parking_release.py live-test \
+    --at 2026-12-05T07:00:00 --building NEWTON --floor "Parking Superficie C" \
+    --state-dir /var/lib/bookker-parking --confirm
+ExecStopPost=-/usr/bin/systemctl --user start bookker-keepalive.timer
+TimeoutStartSec=6min
+TimeoutStopSec=5s
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true
+SyslogIdentifier=bookker-livetest

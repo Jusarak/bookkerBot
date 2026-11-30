@@ -5,17 +5,20 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import parking_fanout
 import parking_release
+from parking_fanout import intent_path
 from parking_booking import (
     BOOK_ACTION, BOOKING_LOADING, FINAL_ACTION, FINAL_ATTEMPT, READY_BUTTON, SIGN_IN, SUBMISSION_VIEW,
     WATCH_SPACE_SEARCH, BookingProblem, ParkingForm, read_intent, write_json,
 )
-from parking_schedule import EXAMPLE, PRODUCTION, Schedule, ZONE
+from parking_schedule import EXAMPLE, EXAMPLE_FANOUT, MAX_FANOUT, Schedule, ZONE
 from test_parking_booking import MATCH, OfflineForm, locator
 
 
@@ -103,6 +106,7 @@ class ReleaseForm(OfflineForm):
         super().__init__()
         self.fixture = testcase
         self.page = page
+        self.clock = testcase.clock
         self.existing = []
         self.intent = testcase.intent
 
@@ -110,12 +114,12 @@ class ReleaseForm(OfflineForm):
         self.events.append("auth")
         if self.fixture.expired:
             raise BookingProblem("Bookker requires sign-in.", SIGN_IN)
-        self.fixture.clock.advance(1)
+        self.clock.advance(1)
 
     def open(self, building, floor, vehicle, *, release_ready=False):
         assert release_ready == self.page.reload.called
         self.events.append("form")
-        self.fixture.clock.advance(self.fixture.prep_seconds)
+        self.clock.advance(self.fixture.prep_seconds)
         return super().open(building, floor, vehicle)
 
     def bookings(self, base_url, day, *, reload, include_inactive=False):
@@ -125,45 +129,46 @@ class ReleaseForm(OfflineForm):
 
     def next_date(self, earliest, *, exact, on_dispatch):
         self.events.append("date")
-        assert self.fixture.clock.now() >= self.fixture.occurrence.release
+        assert self.clock.now() >= self.fixture.occurrence.release
         assert exact and earliest == self.fixture.occurrence.target
         if self.fixture.stale_form and not self.page.reload.called:
             return None
         on_dispatch("date_dispatch")
-        self.fixture.clock.advance(0.008)
+        self.clock.advance(0.008)
         return super().next_date(earliest, exact=exact)
 
     def whole_day(self, expected_shifts, *, verify_all=False, release_ready=False):
         assert verify_all and release_ready and not expected_shifts
-        self.fixture.clock.advance(0.015)
+        self.clock.advance(0.015)
         return self.span, False
 
-    def select_space(self, building, floor, span, spot_name, spot_id, *, require_material, on_dispatch):
+    def select_space(self, building, floor, span, spot_name, spot_id, *, require_material, on_dispatch, rank=0):
         self.events.append("search")
-        assert self.fixture.clock.now() >= self.fixture.occurrence.release
+        assert self.clock.now() >= self.fixture.occurrence.release
         on_dispatch("refresh_dispatch")
-        self.fixture.clock.advance(0.035)
+        self.clock.advance(0.035)
         if self.fixture.unavailable:
             return None
-        return super().select_space(building, floor, span, spot_name, spot_id, require_material=require_material)
+        return super().select_space(building, floor, span, spot_name, spot_id,
+                                    require_material=require_material, rank=rank)
 
     def review(self, day, span, all_day, building, floor, choice, vehicle, *, verify_all=False,
                release_ready=False):
         assert verify_all and release_ready
         self.events.append("review")
-        self.fixture.clock.advance(self.fixture.review_seconds)
-        self.fixture.review_at = self.fixture.clock.now()
+        self.clock.advance(self.fixture.review_seconds)
+        self.fixture.review_at = self.clock.now()
         return super().review(day, span, all_day, building, floor, choice, vehicle)
 
     def wait_for_submission(self, before, *, watch_final, verify_prompt, scheduled):
         assert scheduled
-        self.fixture.clock.advance(0.020)
+        self.clock.advance(0.020)
         return super().wait_for_submission(before, watch_final=watch_final)
 
     def click(self, *, timeout):
         self.clicks += 1
         self.events.append("book")
-        assert timeout > 0 and self.fixture.clock.now() >= self.fixture.occurrence.release
+        assert timeout > 0 and self.clock.now() >= self.fixture.occurrence.release
         assert read_intent(self.intent) == self.selection
         if self.fixture.confirmed:
             self.after_submit = [self.fixture.confirmed_record]
@@ -265,16 +270,16 @@ class ReleaseControls(ReleaseForm, ParkingForm):
         return self.day.isoformat()
 
     def set_date(self, value, *, timeout):
-        assert self.fixture.clock.now() >= self.fixture.occurrence.release
+        assert self.clock.now() >= self.fixture.occurrence.release
         self.day = date.fromisoformat(value)
         assert self.day == self.fixture.occurrence.target
         self.events.append("date")
-        self.fixture.clock.advance(0.008)
+        self.clock.advance(0.008)
 
     def shifts_loaded(self, **kwargs):
         assert self.day is not None
-        self.fixture.clock.advance(0.010)
-        self.shifts_loaded_at = self.fixture.clock.now()
+        self.clock.advance(0.010)
+        self.shifts_loaded_at = self.clock.now()
 
     def available_shifts(self):
         assert self.shifts_loaded_at is not None
@@ -289,7 +294,7 @@ class ReleaseControls(ReleaseForm, ParkingForm):
 
     def dispatch_search(self, key, *, timeout):
         assert key == "Enter" and self.selected == {"07:00–14:00", "14:00–23:00"}
-        assert self.fixture.clock.now() >= self.fixture.occurrence.release
+        assert self.clock.now() >= self.fixture.occurrence.release
         self.events.append("search")
         self.submitted_search = True
         if self.fixture.stale_results or self.fixture.stale_empty:
@@ -310,10 +315,10 @@ class ReleaseControls(ReleaseForm, ParkingForm):
             assert self.empty_message.count() == 1
         seconds = timeout / 1000
         if self.fixture.result_seconds > seconds:
-            self.fixture.clock.advance(seconds)
+            self.clock.advance(seconds)
             raise TimeoutError("results did not refresh")
         self.events.append("results")
-        self.fixture.clock.advance(self.fixture.result_seconds)
+        self.clock.advance(self.fixture.result_seconds)
         self.search_complete = True
 
     def available_rows(self):
@@ -325,8 +330,8 @@ class ReleaseControls(ReleaseForm, ParkingForm):
 
     def submit_ready(self, **kwargs):
         assert "resource" in self.events
-        self.fixture.clock.advance(0.007)
-        self.fixture.review_at = self.fixture.clock.now()
+        self.clock.advance(0.007)
+        self.fixture.review_at = self.clock.now()
 
     def review(self, *args, **kwargs):
         self.selection, submit = ParkingForm.review(self, *args, **kwargs)
@@ -375,22 +380,22 @@ class ReleaseConfirmation(ReleaseControls):
         assert timeout > 0 and read_intent(self.intent) == self.selection
         self.clicks += 1
         self.events.append("book")
-        self.prompt_at = self.fixture.clock.now() + timedelta(seconds=self.fixture.final_seconds)
+        self.prompt_at = self.clock.now() + timedelta(seconds=self.fixture.final_seconds)
 
     def wait_for_change(self, script, *, arg, timeout):
         if script != SUBMISSION_VIEW:
             return self.finish_search(script, arg=arg, timeout=timeout)
         if arg["before"] is not None:
-            seconds = (self.prompt_at - self.fixture.clock.now()).total_seconds()
+            seconds = (self.prompt_at - self.clock.now()).total_seconds()
             if seconds > timeout / 1000:
-                self.fixture.clock.advance(timeout / 1000)
+                self.clock.advance(timeout / 1000)
                 raise TimeoutError("final control did not become enabled")
-            self.fixture.clock.advance(seconds)
+            self.clock.advance(seconds)
             self.final_ready = True
         return Mock(**{"json_value.return_value": [self.view_text(), "0" if self.final_ready else ""]})
 
     def confirm(self, *, timeout):
-        assert timeout > 0 and self.fixture.clock.now() == self.prompt_at
+        assert timeout > 0 and self.clock.now() == self.prompt_at
         claim = json.loads(self.intent.with_suffix(FINAL_ATTEMPT).read_text())
         assert claim["action"] == "confirm-reviewed-booking-once"
         self.events.append("final")
@@ -410,7 +415,7 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(EXAMPLE.calendars(), ["Wed,Sun *-*-* 23:59:30 Europe/Madrid"])
 
     def test_wall_clock_and_calendar_week_across_dst(self):
-        policy = Schedule(time(7), (6,), "NEWTON", "Parking Torres Quevedo")
+        policy = Schedule(time(7), (6,), "NEWTON", "Parking Torres Quevedo", fanout=1)
         spring = policy.occurrence(date(2026, 3, 22))
         autumn = policy.occurrence(date(2026, 10, 18))
         self.assertEqual(spring.target, date(2026, 3, 29))
@@ -418,15 +423,29 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(policy.occurrence(spring.target).release - spring.release, timedelta(days=7, hours=-1))
         self.assertEqual(policy.occurrence(autumn.target).release - autumn.release, timedelta(days=7, hours=1))
 
-        repeated = Schedule(time(2, 15), (6,), "NEWTON", "Parking Torres Quevedo")
+        repeated = Schedule(time(2, 15), (6,), "NEWTON", "Parking Torres Quevedo", fanout=1)
         self.assertIsNone(repeated.occurrence(spring.target))
         self.assertEqual(repeated.occurrence(autumn.target).release.hour, 0)
 
-        crossing = Schedule(time(3), (6,), "NEWTON", "Parking Torres Quevedo")
+        crossing = Schedule(time(3), (6,), "NEWTON", "Parking Torres Quevedo", fanout=1)
         self.assertEqual(crossing.occurrence(spring.target).wake.isoformat(), "2026-03-29T00:59:00+00:00")
         self.assertEqual(crossing.occurrence(autumn.target).wake.isoformat(), "2026-10-25T01:59:00+00:00")
         self.assertIn("Sun *-03~01..07 00:59:00 UTC", crossing.calendars())
         self.assertIn("Sun *-10~01..07 01:59:00 UTC", crossing.calendars())
+
+        # A concurrent fan-out warms one browser per attempt, so every wake moves earlier.
+        concurrent = Schedule(time(3), (6,), "NEWTON", "Parking Torres Quevedo", fanout=10, direct=False)
+        self.assertEqual(concurrent.warmup, timedelta(seconds=120))
+        self.assertEqual(concurrent.occurrence(spring.target).wake.isoformat(), "2026-03-29T00:58:00+00:00")
+        self.assertIn("Sun *-03~01..07 00:58:00 UTC", concurrent.calendars())
+        # Direct mode posts from one page, so its warm-up does not grow with the fan-out.
+        self.assertEqual(Schedule(time(3), (6,), "NEWTON", "Parking Torres Quevedo", fanout=28).warmup,
+                         timedelta(seconds=60))
+        for invalid in (0, MAX_FANOUT + 1):
+            with self.assertRaises(ValueError):
+                Schedule(time(7), (6,), "NEWTON", "Parking Torres Quevedo", fanout=invalid)
+        with self.assertRaises(ValueError):
+            Schedule(time(7), (6,), "NEWTON", "Parking Torres Quevedo", fanout=28, direct=False)
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze is unavailable")
     def test_example_timer_next_wake(self):
@@ -551,7 +570,9 @@ class ScheduledEntryPointTests(unittest.TestCase):
     def test_missed_and_disabled_exit_without_browser_or_state(self):
         shutil.rmtree(self.state)
         self.clock.at = self.occurrence.close
-        for schedule, status in ((EXAMPLE, "missed"), (PRODUCTION, "disabled")):
+        # An incomplete policy must refuse to run, whatever the checked-in one says.
+        incomplete = Schedule(release_time=None, parking_weekdays=(), building=None, floor=None)
+        for schedule, status in ((EXAMPLE, "missed"), (incomplete, "disabled")):
             with self.subTest(status=status):
                 code, trace = self.run_entry(schedule=schedule)
                 self.assertEqual(code, 0)
@@ -769,3 +790,252 @@ class ScheduledEntryPointTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParallelClock(FixtureClock):
+    """Wall time shared by attempts that run at once: the slowest branch sets it."""
+
+    def __init__(self, now):
+        super().__init__(now)
+        self.branches = []
+
+    def branch(self):
+        clock = FixtureClock(self.start)
+        self.branches.append(clock)
+        return clock
+
+    def now(self):
+        return max([self.at, *(clock.at for clock in self.branches)])
+
+
+class ConcurrentForm(ReleaseForm):
+    """One warmed browser per attempt. Each claims a different rank in the same results list."""
+
+    def __init__(self, testcase, page, clock):
+        super().__init__(testcase, page)
+        self.clock = clock
+        self.slot = None
+        self.ranked_spaces = testcase.spaces[:testcase.offered]
+
+    def next_date(self, earliest, *, exact, on_dispatch):
+        if self.fixture.synchronize:
+            # Breaks unless every attempt reaches the release instant at the same time.
+            self.fixture.at_release.wait()
+        return super().next_date(earliest, exact=exact, on_dispatch=on_dispatch)
+
+    def select_space(self, building, floor, span, spot_name, spot_id, *, require_material, on_dispatch, rank=0):
+        self.slot = rank
+        self.intent = intent_path(self.fixture.state, self.fixture.occurrence.target.isoformat(),
+                                  rank, self.fixture.schedule.fanout)
+        return super().select_space(building, floor, span, spot_name, spot_id,
+                                    require_material=require_material, on_dispatch=on_dispatch, rank=rank)
+
+    def bookings(self, base_url, day, *, reload, include_inactive=False):
+        if reload:
+            # Reloaded Bookings also lists what the other attempts have just booked.
+            self.after_submit = self.fixture.booked_records()
+        return super().bookings(base_url, day, reload=reload, include_inactive=include_inactive)
+
+    def click(self, *, timeout):
+        self.clicks += 1
+        self.events.append("book")
+        assert timeout > 0 and self.clock.now() >= self.fixture.occurrence.release
+        assert read_intent(self.intent) == self.selection
+        if self.slot in self.fixture.refused:
+            self.after_book = ("Bookker reported an existing or conflicting reservation.", None)
+            return
+        self.fixture.record_booked(self.space)
+
+
+class ConcurrentReleaseTests(unittest.TestCase):
+    """Ten simultaneous attempts for ten spaces, reconciled to the one reservation kept."""
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(work.cleanup)
+        self.state = Path(work.name) / "state"
+        self.state.mkdir()
+        self.session = self.state / "session.json"
+        self.session.write_text('{"synthetic": true}')
+        self.schedule = EXAMPLE_FANOUT
+        self.occurrence = self.schedule.occurrence(date(2026, 11, 23))
+        self.confirmed_record = MATCH.replace("November 23", "November 30")
+        self.spaces = [f"PTQ-1{index:02d}" for index in range(self.schedule.fanout)]
+        self.offered = self.schedule.fanout
+        self.refused = set()
+        self.synchronize = True
+        self.at_release = threading.Barrier(self.schedule.fanout, timeout=20)
+        self.ledger = threading.Lock()
+        self.booked = []
+        self.cancellations = []
+        self.cancel_outcome = "cancelled"
+        self.forms = []
+        self.closed = []
+        # ReleaseForm fixture switches that stay off for the whole fan-out.
+        self.clock = FixtureClock(self.occurrence.wake)
+        self.intent = self.state / f"{self.occurrence.target}.intent.json"
+        self.confirmed = True
+        self.unavailable = False
+        self.expired = False
+        self.expired_on_reload = False
+        self.stale_form = False
+        self.prep_seconds = 2
+        self.review_seconds = 0
+
+    def record_for(self, space):
+        return self.confirmed_record.replace("PTQ-123", space).replace("OFFLINE-123", f"OFFLINE-{space[-3:]}")
+
+    def record_booked(self, space):
+        with self.ledger:
+            self.booked.append(self.record_for(space))
+
+    def booked_records(self):
+        with self.ledger:
+            return list(self.booked)
+
+    def cancel(self, client, *, target, confirm, state, show_preview):
+        assert confirm and client is not None
+        with self.ledger:
+            self.cancellations.append(target)
+        show_preview({"space": target.space})
+        write_json(state, {"version": 1, "action": "cancel-one-occurrence", "target": target.space})
+        return {"outcome": self.cancel_outcome, "reason": "fixture cancellation"}
+
+    def run_fanout(self, *args):
+        stdout = io.StringIO()
+        parallel = ParallelClock(self.occurrence.wake)
+        clocks = {}
+
+        def make_clock():
+            # Each attempt thread warms, waits and submits on its own branch of wall time.
+            clock = parallel if not clocks else parallel.branch()
+            clocks[threading.current_thread()] = clock
+            return clock
+
+        def launch(client, *, storage_state, timezone_id, wait_timeout):
+            self.assertEqual(Path(storage_state), self.session)
+            self.assertEqual(timezone_id, "Europe/Madrid")
+            self.assertGreater(wait_timeout(30_000), 0)
+            client.page = Mock()
+            client.browser, client.context = Mock(), Mock()
+            with self.ledger:
+                self.closed.append((client.browser, client.context))
+
+        def make_form(page):
+            form = ConcurrentForm(self, page, clocks[threading.current_thread()])
+            with self.ledger:
+                self.forms.append(form)
+            return form
+
+        with (
+            patch.object(parking_release, "RenewalMail", side_effect=KeyError),
+            patch.object(parking_release, "PRODUCTION", self.schedule),
+            patch.object(parking_release, "WallClock", side_effect=make_clock),
+            patch("parking_booking.ParkingForm", side_effect=make_form),
+            patch.object(parking_fanout, "cancel_parking", side_effect=self.cancel),
+            patch.object(parking_release.BookkerClient, "_launch", autospec=True, side_effect=launch) as start,
+            contextlib.redirect_stdout(stdout),
+        ):
+            code = parking_release.main(["run", "--state-dir", str(self.state), *args])
+        self.assertEqual(start.call_count, self.schedule.fanout)
+        for browser, context in self.closed:
+            browser.close.assert_called_once()
+            context.close.assert_called_once()
+        out = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        for secret in (ConcurrentForm.vehicle, "OFFLINE-1", "PTQ-1"):
+            self.assertNotIn(secret, stdout.getvalue())
+        return code, out
+
+    def offsets(self, trace, event):
+        return sorted(line["offset_ms"] for line in trace if line["event"] == event)
+
+    def attempts_in(self, trace, event):
+        return sorted(line["attempt"] for line in trace if line["event"] == event)
+
+    def saved_spaces(self):
+        return [read_intent(path).space for path in sorted(self.state.glob("*.attempt-*.intent.json"))]
+
+    def test_every_attempt_books_a_different_space_at_the_release_instant(self):
+        code, trace = self.run_fanout()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.forms), self.schedule.fanout)
+        # Each rank reached Bookker at the release instant, not behind the attempt before it.
+        self.assertEqual(self.attempts_in(trace, "date_dispatch"), list(range(self.schedule.fanout)))
+        self.assertEqual(set(self.offsets(trace, "date_dispatch")), {0})
+        self.assertEqual(set(self.offsets(trace, "submit_dispatch")), {58})
+        self.assertEqual(self.attempts_in(trace, "submit_dispatch"), list(range(self.schedule.fanout)))
+        self.assertEqual([form.clicks for form in self.forms], [1] * self.schedule.fanout)
+        self.assertEqual(self.saved_spaces(), self.spaces)
+        # Bookker accepted all ten, so nine are released and the lowest rank is kept.
+        exit_line = trace[-1]
+        self.assertEqual(exit_line["outcome"], "confirmed")
+        self.assertEqual(exit_line["attempts"], 10)
+        self.assertEqual(exit_line["outcomes"], {"confirmed": 10})
+        self.assertEqual(exit_line["kept"], 0)
+        self.assertNotIn("duplicates_pending", exit_line)
+        self.assertEqual([target.space for target in self.cancellations], self.spaces[1:])
+        self.assertEqual({target.reference for target in self.cancellations},
+                         {f"OFFLINE-1{index:02d}" for index in range(1, 10)})
+        self.assertEqual(self.attempts_in(trace, "duplicate_released"), list(range(1, 10)))
+        kept = next(line for line in trace if line["event"] == "duplicates_observed")
+        self.assertEqual((kept["kept"], kept["cancelling"]), (0, list(range(1, 10))))
+        if os.environ.get("BOOKKER_OFFLINE_TRACE") == "1":
+            for row in trace:
+                print(json.dumps(row))
+
+    def test_fewer_offered_spaces_than_attempts_still_keeps_one(self):
+        self.offered = 3
+        code, trace = self.run_fanout()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.saved_spaces(), self.spaces[:3])
+        self.assertEqual(trace[-1]["outcomes"], {"confirmed": 3, "unavailable": 7})
+        self.assertEqual(trace[-1]["outcome"], "confirmed")
+        self.assertEqual([target.space for target in self.cancellations], self.spaces[1:3])
+
+    def test_one_acceptance_among_refusals_needs_no_cancellation(self):
+        self.refused = set(range(self.schedule.fanout)) - {5}
+        code, trace = self.run_fanout()
+        self.assertEqual(code, 0)
+        self.assertEqual(trace[-1]["outcome"], "confirmed")
+        self.assertEqual(trace[-1]["confirmed"], [5])
+        self.assertEqual(trace[-1]["outcomes"], {"confirmed": 1, "uncertain": 9})
+        self.assertEqual(self.cancellations, [])
+        self.assertNotIn("duplicates_observed", [line["event"] for line in trace])
+
+    def test_unresolved_duplicate_fails_the_oneshot(self):
+        self.cancel_outcome = "unknown"
+        self.offered = 2
+        code, trace = self.run_fanout()
+        self.assertEqual(code, 1)
+        self.assertEqual(trace[-1]["outcome"], "confirmed")
+        self.assertEqual(trace[-1]["duplicates_pending"], [1])
+        self.assertEqual(trace[-1]["kept"], 0)
+        self.assertNotIn("released", trace[-1])
+        self.assertIn("duplicate reservation still needs cancellation", trace[-1]["reason"])
+
+    def test_a_broken_cancellation_still_reports_the_duplicate(self):
+        self.offered = 3
+        self.cancel = Mock(side_effect=RuntimeError("private fixture browser error"))
+        code, trace = self.run_fanout()
+        self.assertEqual(code, 1)
+        self.assertEqual(trace[-1]["outcome"], "confirmed")
+        self.assertEqual(trace[-1]["duplicates_pending"], [1, 2])
+        self.assertEqual([line["outcome"] for line in trace if line["event"] == "duplicate_released"],
+                         ["unknown", "unknown"])
+
+    def test_keeping_duplicates_cancels_nothing(self):
+        code, trace = self.run_fanout("--keep-duplicates")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.cancellations, [])
+        self.assertEqual(trace[-1]["confirmed"], list(range(10)))
+        self.assertNotIn("kept", trace[-1])
+
+    def test_expired_session_alerts_once_for_the_whole_fanout(self):
+        self.expired = True
+        self.synchronize = False
+        code, trace = self.run_fanout()
+        self.assertEqual(code, 0)
+        self.assertEqual(trace[-1]["outcome"], "auth_required")
+        self.assertEqual(trace[-1]["outcomes"], {"auth_required": 10})
+        self.assertEqual([line["event"] for line in trace].count("expiry_alert"), 1)
+        self.assertEqual(self.saved_spaces(), [])

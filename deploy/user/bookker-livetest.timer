@@ -1,0 +1,14 @@
+[Unit]
+Description=Wake before the Bookker live test release
+
+[Timer]
+# One instant only. Edit this and the service's --at together.
+# Start a few seconds inside the warm-up window: firing before it opens exits "missed".
+OnCalendar=2026-12-05 06:59:05 Europe/Madrid
+AccuracySec=1us
+RandomizedDelaySec=0
+Persistent=false
+Unit=bookker-livetest.service
+
+[Install]
+WantedBy=timers.target
