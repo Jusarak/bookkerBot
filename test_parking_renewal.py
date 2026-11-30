@@ -6,6 +6,7 @@ import io
 import json
 import os
 import selectors
+import socket
 import stat
 import sys
 import tempfile
@@ -81,6 +82,8 @@ class FakePlaywright:
         self.drivers = []
         self.login = Mock(url=BOOKKER, screenshot=AsyncMock(return_value=b"IdP frame"),
                           goto=AsyncMock(side_effect=self.redirect_login))
+        self.login.frames = [self.login.main_frame]
+        self.login.main_frame.get_by_text.return_value.evaluate_all = AsyncMock()
         self.login.touchscreen.tap = AsyncMock()
         self.login.keyboard.insert_text = AsyncMock(side_effect=self.complete_login)
         self.login_context = Mock(pages=[self.login], new_page=AsyncMock(return_value=self.login),
@@ -97,7 +100,8 @@ class FakePlaywright:
             AsyncMock(return_value=0)
         )
         self.verified_page.goto = AsyncMock()
-        self.fresh = Mock(new_page=AsyncMock(return_value=self.verified_page), close=AsyncMock())
+        self.fresh = Mock(new_page=AsyncMock(return_value=self.verified_page), close=AsyncMock(),
+                          storage_state=AsyncMock(side_effect=lambda **_: self.sessions[-1]))
         self.login_browser = Mock(new_context=AsyncMock(return_value=self.login_context), close=AsyncMock())
         self.validation_browser = Mock(new_context=AsyncMock(side_effect=self.fresh_context), close=AsyncMock())
 
@@ -142,8 +146,11 @@ class MobileEntryPointTests(unittest.TestCase):
         self.original = (self.session.stat().st_ino, self.session.read_bytes())
         ReplacementViewer.instances.clear()
 
-    def request(self, method, path, data=None, *, identity=IDENTITY, origin=ORIGIN):
-        request = f"{method} {path} HTTP/1.0\r\nHost: {ORIGIN.removeprefix('https://')}\r\n"
+    def request(self, method, path, data=None, *, identity=IDENTITY, origin=ORIGIN,
+                host=ORIGIN.removeprefix("https://"), forwarded=()):
+        request = f"{method} {path} HTTP/1.0\r\nHost: {host}\r\n"
+        for name, value in forwarded:
+            request += f"{name}: {value}\r\n"
         if identity:
             request += f"Tailscale-User-Login: {identity}\r\n"
         if method == "POST":
@@ -229,6 +236,28 @@ class MobileEntryPointTests(unittest.TestCase):
     def assert_original(self):
         self.assertEqual((self.session.stat().st_ino, self.session.read_bytes()), self.original)
 
+    def test_phone_over_serve_unix_socket_checks_external_origin_and_login(self):
+        authority = ORIGIN.removeprefix("https://")
+        forwarded = [("X-Forwarded-Host", authority), ("X-Forwarded-Proto", "https")]
+        def scenario():
+            self.server.socket.family = socket.AF_INET
+            self.assertEqual(self.request("GET", "/", host="localhost", forwarded=forwarded)[0], 403)
+            self.server.socket.family = socket.AF_UNIX
+            proxy = {"host": "localhost", "forwarded": forwarded}
+            self.assertEqual(self.request("GET", "/", **proxy)[0], 200)
+            self.assertEqual(self.request("GET", "/", identity=None, **proxy)[0], 403)
+            self.assertEqual(self.request("GET", "/", identity="other@example.test", **proxy)[0], 403)
+            self.assertEqual(self.request("GET", "/", host=authority, forwarded=forwarded)[0], 403)
+            for invalid in ([], forwarded[:1], [("X-Forwarded-Host", "wrong.test"), forwarded[1]],
+                            [forwarded[0], ("X-Forwarded-Proto", "http")], [*forwarded, forwarded[0]]):
+                self.assertEqual(self.request("GET", "/", host="localhost", forwarded=invalid)[0], 403)
+            self.assertEqual(self.request("POST", "/start", origin="https://elsewhere.test", **proxy)[0], 403)
+            self.assertEqual(self.request("POST", "/start", **proxy)[0], 200)
+            attempt = self.request("GET", "/status", **proxy)[1]["attempt"]
+            self.assertEqual(self.request("POST", "/cancel", {"attempt": attempt}, **proxy)[0], 200)
+
+        self.run_mobile(scenario, viewer="test_parking_renewal:ReplacementViewer")
+
     def test_read_only_preview_other_identity_and_replacement_viewer_cancellation(self):
         def scenario():
             self.assertEqual(self.request("HEAD", "/", identity=None)[0], 403)
@@ -270,6 +299,8 @@ class MobileEntryPointTests(unittest.TestCase):
 
         records = self.run_mobile(scenario, fake=fake, window=0.25)
         self.assertEqual(records[-1]["outcome"], "timed_out")
+        fake.login.main_frame.get_by_text.return_value.evaluate_all.assert_awaited_once()
+        self.assertEqual(fake.login.screenshot.await_args.kwargs["mask"], [fake.login.main_frame.locator.return_value])
         fake.login_context.close.assert_awaited_once()
         fake.login_browser.close.assert_awaited_once()
         fake.drivers[0].__aexit__.assert_awaited_once()

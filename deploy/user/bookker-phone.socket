@@ -1,0 +1,10 @@
+[Unit]
+Description=Private Unix socket for Bookker sign-in from Tailscale
+
+[Socket]
+ListenStream=%t/bookker-renewal.sock
+SocketMode=0600
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

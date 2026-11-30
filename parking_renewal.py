@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import socket
+import struct
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from importlib import import_module
 from pathlib import Path
@@ -15,6 +16,7 @@ from uuid import uuid4
 
 from parking_booking import write_json
 from parking_notify import renewal_origin
+from parking_session import session_lock
 from parking_viewer import HEIGHT, KEYS, WIDTH, SignInIncomplete, validate_session
 
 FILES = {
@@ -47,7 +49,13 @@ class Renewal:
         self.exit_required = False
 
     def status(self):
-        return {"phase": self.phase, "attempt": self.attempt}
+        state = {"phase": self.phase, "attempt": self.attempt}
+        autofill = getattr(self.viewer, "autofill_status", None)
+        if self.phase == "sign_in" and autofill in ("submitted", "verification", "password_site", "manual", "locked"):
+            state["autofill"] = autofill
+            if autofill in ("password_site", "manual"):
+                state["sign_in_host"] = getattr(self.viewer, "sign_in_host", None)
+        return state
 
     def start(self):
         if self.exit_required or self.phase in RUNNING:
@@ -72,10 +80,11 @@ class Renewal:
                     isinstance(candidate.get(key), list) for key in ("cookies", "origins")
                 ):
                     raise SignInIncomplete
-                await self.validate(self.base_url, candidate)
+                verified = await self.validate(self.base_url, candidate)
                 if asyncio.get_running_loop().time() >= limit.when():
                     raise TimeoutError
-                write_json(self.session, candidate)
+                with session_lock(self.session.with_suffix(".lock")):
+                    write_json(self.session, verified)
                 result = "verified"
         except SignInIncomplete:
             result = "sign_in_incomplete"
@@ -182,8 +191,20 @@ class MobileRequest(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def allowed(self):
-        if (self.headers.get_all("Tailscale-User-Login") != [self.server.identity]
-                or self.headers.get_all("Host") != [self.server.origin.removeprefix("https://")]):
+        authority = self.server.origin.removeprefix("https://")
+        host = self.headers.get_all("Host")
+        if self.server.socket.family == socket.AF_UNIX:
+            # Serve rewrites Host for Unix upstreams and forwards the original authority.
+            origin_matches = (host == ["localhost"]
+                              and self.headers.get_all("X-Forwarded-Host") == [authority]
+                              and self.headers.get_all("X-Forwarded-Proto") == ["https"])
+        else:
+            origin_matches = host == [authority]
+        login_matches = self.headers.get_all("Tailscale-User-Login") == [self.server.identity]
+        if not (origin_matches and login_matches):
+            if self.path == "/" and self.command in {"GET", "HEAD"}:
+                print(json.dumps({"event": "renewal_access_denied", "login_matches": login_matches,
+                                  "origin_matches": origin_matches}), flush=True)
             self.send(403, {"error": "Tailnet identity required"})
             return False
         self.server.last_request = monotonic()
@@ -248,6 +269,14 @@ class MobileServer(HTTPServer):
         self.identity, self.origin, self.renewal = identity, origin, renewal
         self.last_request = monotonic()
 
+    def verify_request(self, request, client_address):
+        if request.family == socket.AF_UNIX:
+            # tailscaled supplies the identity header. Reject other local processes.
+            creds = request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _, uid, _ = struct.unpack("3i", creds)
+            return uid == 0
+        return super().verify_request(request, client_address)
+
     def handle_error(self, request, client_address):
         # Never include browser, request or credential details in the journal.
         pass
@@ -274,10 +303,14 @@ def activated_socket():
         raise ValueError("Run from the systemd renewal socket")
     listener = socket.socket(fileno=3)
     os.set_inheritable(listener.fileno(), False)
-    if listener.family != socket.AF_INET or listener.getsockname()[0] != "127.0.0.1":
-        listener.close()
-        raise ValueError("Expected the private loopback listener")
-    return listener
+    if listener.family == socket.AF_INET and listener.getsockname()[0] == "127.0.0.1":
+        return listener
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if (listener.family == socket.AF_UNIX and runtime
+            and listener.getsockname() == str(Path(runtime) / "bookker-renewal.sock")):
+        return listener
+    listener.close()
+    raise ValueError("Expected the private renewal listener")
 
 
 def main(argv=None):

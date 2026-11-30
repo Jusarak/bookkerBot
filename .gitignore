@@ -206,5 +206,12 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
-# Local Bookker sign-in session
-/auth_state.json
+# Private Bookker sessions, login configuration and browser captures
+auth_state.json
+session.json
+microsoft-login.cred
+phone.env
+bookker-renewal.env
+bookker-parking.env
+/captures/
+/captures_flow/

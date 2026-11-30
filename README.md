@@ -77,5 +77,8 @@ controls. The Bookings DOM callback test also uses Node.js when available.
 
 ## Scheduled parking on Debian
 
+[Phone sign-in and session keepalive](deploy/README.md#phone-sign-in-and-session-keepalive)
+covers saving a Bookker login from a phone and keeping it active between uses.
+
 [Scheduled parking deployment and verification](deploy/README.md) covers the
 Debian oneshot, the generated calendar timer, offline traces and operator checks.

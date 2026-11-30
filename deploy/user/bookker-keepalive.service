@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the saved Bookker session
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/workspace/code/bookkerBot
+EnvironmentFile=-%h/.config/bookker/phone.env
+ExecStart=%h/workspace/code/bookkerBot/.venv/bin/python -B parking_session.py
+TimeoutStartSec=60s
+UMask=0077
+NoNewPrivileges=true

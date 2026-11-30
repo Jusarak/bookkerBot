@@ -1572,6 +1572,7 @@ class ParkingCommandTests(unittest.TestCase):
             with self.assertRaisesRegex(BookingProblem, "outside its active results list"):
                 read()
 
+    @patch("parking_booking.datetime", RunDate)
     def test_bookings_callback_keeps_explicit_rows_separate_inside_a_card(self):
         node = shutil.which("node")
         playwright = importlib.util.find_spec("playwright")
@@ -1591,7 +1592,7 @@ class ParkingCommandTests(unittest.TestCase):
         cards = view.locator.return_value.and_.return_value.filter.return_value
         view.locator.return_value.filter.return_value.count.return_value = 0
         period = Mock()
-        period.inner_text.return_value = "This week"
+        period.inner_text.return_value = "Next week"
         day = date(2026, 11, 23)
         selection = Selection(day.isoformat(), "07:00", "23:00", "NEWTON",
                               "Parking Torres Quevedo", "PTQ-123")
@@ -1602,7 +1603,7 @@ class ParkingCommandTests(unittest.TestCase):
                 const [callback, selector, first, second, extra] =
                     JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
                 const card = {
-                    innerText: ['Period', 'This week', first, second, extra].join('\n'),
+                    innerText: ['Period', 'Next week', first, second, extra].join('\n'),
                     parentElement: null,
                     matches: () => false,
                 };

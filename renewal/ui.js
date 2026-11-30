@@ -14,6 +14,13 @@ const messages = {
   failed: "Renewal failed. The installed session was preserved. Start again to retry.",
 };
 const activePhases = new Set(["starting", "sign_in", "verifying", "closing"]);
+const autofillMessages = {
+  submitted: "Password submitted to Microsoft. Complete any verification, then tap Verify and save once Bookker opens.",
+  verification: "Complete Microsoft's verification, then tap Verify and save once Bookker opens.",
+  password_site: "The password field is on another site. Continue manually if you recognize it.",
+  manual: "Continue on the sign-in screen below. Autofill could not verify the next step.",
+  locked: "The saved sign-in could not be unlocked. Sign in manually below or enroll it again on the server.",
+};
 const frame = byId("frame");
 let state = {phase: "idle", attempt: null};
 let frameUrl;
@@ -24,7 +31,8 @@ let actionInFlight = false;
 function render(next) {
   state = next;
   const active = activePhases.has(state.phase);
-  byId("status").textContent = messages[state.phase];
+  byId("status").textContent = autofillMessages[state.autofill] || messages[state.phase];
+  if (state.sign_in_host) byId("status").textContent += " The current site is " + state.sign_in_host + ".";
   byId("start").hidden = active;
   byId("viewer").hidden = state.phase !== "sign_in";
   byId("cancel").hidden = !active || state.phase === "closing";

@@ -1,0 +1,12 @@
+[Unit]
+Description=Renew the Bookker session from a phone
+
+[Service]
+WorkingDirectory=%h/workspace/code/bookkerBot
+EnvironmentFile=%h/.config/bookker/phone.env
+ExecStart=%h/workspace/code/bookkerBot/.venv/bin/python -B parking_renewal.py
+RuntimeMaxSec=15min
+TimeoutStopSec=6s
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=true

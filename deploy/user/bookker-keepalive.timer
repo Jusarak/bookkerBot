@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep the Bookker session active every 30 minutes
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=30min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

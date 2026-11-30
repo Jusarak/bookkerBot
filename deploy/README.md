@@ -8,6 +8,81 @@ The service has a three-minute hard limit, followed by at most five seconds for
 termination of its process group. This includes bounded time for Bookings
 readback after a submission.
 
+## Phone sign-in and session keepalive
+
+The user timer visits Bookings every 30 minutes and saves any updated session
+data that Bookker issues. The browser closes after each check. A sign-in
+redirect pauses further visits until a new session is saved from the phone.
+The timer works independently of the parking schedule. Bookker and the
+organization's identity provider control when MFA is required.
+
+These units use the checkout at `~/workspace/code/bookkerBot` and the
+private state directory `/var/lib/bookker-parking`, owned by the account
+running them. Use the Python and Chromium installation below. This phone
+setup uses a Tailscale Serve version that supports Unix socket targets. The
+socket is private to the account and the service accepts connections from
+the root Tailscale daemon. Each request also checks the Tailscale login.
+
+As the account that owns the checkout, create `~/.config/bookker/phone.env`
+with mode `0600`. Set `BOOKKER_RENEWAL_URL` to the host's Tailscale HTTPS
+origin on port 8765, and `BOOKKER_TAILSCALE_LOGIN` to the exact Tailscale
+login on the phone. If your organization uses a different Bookker origin,
+set `BOOKKER_URL` in the same file. Use an untagged phone and allow its
+login to reach the port in the tailnet policy.
+
+```sh
+cd ~/workspace/code/bookkerBot
+mkdir -p ~/.config/systemd/user
+install -m 0644 deploy/user/bookker-* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now bookker-phone.socket bookker-keepalive.timer
+loginctl enable-linger "$USER"
+tailscale serve --bg --https=8765 "unix:/run/user/$(id -u)/bookker-renewal.sock"
+```
+
+If Tailscale requests administrator access, run that last command with
+`sudo`. With Tailscale connected on the phone, open the configured HTTPS
+URL, tap **Start sign-in**, complete Bookker login and MFA, and tap
+**Verify and save**. The page confirms when a fresh browser can open your
+Bookings. You can run a check immediately and inspect its outcome.
+
+```sh
+systemctl --user start bookker-keepalive.service
+journalctl --user -u bookker-keepalive.service -n 5 --no-pager -o cat
+systemctl --user list-timers bookker-keepalive.timer
+```
+
+`active` and `refreshed` mean the check reached Bookings.
+`awaiting_sign_in` and `sign_in_required` mean the phone needs to sign in.
+`check_failed` preserves the saved session and retries on the next timer.
+To stop the checks, run `systemctl --user disable --now bookker-keepalive.timer`.
+
+### Start sign-in with a saved Microsoft work login
+
+From your own terminal on the Debian server, enroll the account once.
+Both prompts hide your typing.
+
+The private phone preview masks login fields and email addresses while keeping
+the surrounding MFA instructions and numbers visible.
+
+```sh
+cd ~/workspace/code/bookkerBot
+.venv/bin/python -B bookker_signin.py
+```
+
+The helper encrypts the email and password together with the user-scoped
+systemd credential service and stores the ciphertext in
+`~/.config/bookker/microsoft-login.cred`. Your server account can decrypt it
+to use the login. Run the same command to update the credential or remove
+that file to turn off autofill. [systemd credential encryption](https://www.freedesktop.org/software/systemd/man/257/systemd-creds.html)
+
+Tap **Start sign-in** on the private phone page. Autofill types the work
+email and presses Enter, then types the password and presses Enter once on
+`https://login.microsoftonline.com`. Complete the verification Microsoft
+requests, then tap **Verify and save** when Bookker opens. If the provider
+uses a different site or presents an unfamiliar step, the phone shows that
+screen for manual sign-in. The recurring keepalive uses the saved session.
+
 ## Schedule and settings
 
 Edit `PRODUCTION` in [`parking_schedule.py`](../parking_schedule.py). Set all
@@ -96,7 +171,8 @@ shows `expiry_alert` with `sent`, `suppressed`, `unconfigured`,
 `delivery_unverified`, `session_replaced` or `state_error`. For an ambiguous
 delivery, check Gmail and the SMTP relay, then use the test command below if
 needed. A verified phone renewal gives the next worker a new generation. Each
-worker opens fresh state from disk. There is no session keepalive timer.
+worker opens fresh state from disk. The optional user keepalive timer can
+refresh that same state between runs.
 
 Choose the intended Tailscale user login and its untagged Android device. The
 examples use `https://debian-server.tail431acd.ts.net:8765/` and reserve port
