@@ -1,5 +1,6 @@
 """Send a single renewal notification for each installed session generation."""
 
+import json
 import os
 import smtplib
 import ssl
@@ -71,6 +72,31 @@ def session_generation(session):
         return "missing"
     identity = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
     return sha256(repr(identity).encode()).hexdigest()
+
+
+def sign_in_needed(state_dir):
+    """Why the saved session needs a phone sign-in, or None when nothing says so.
+
+    Reads only the markers the session check and the release leave for the current
+    session file, and that file's metadata. A new sign-in replaces the session
+    file, which changes its generation and retires every marker at once.
+    """
+    session = state_dir / "session.json"
+    try:
+        generation = session_generation(session)
+        if generation == "missing":
+            return "No saved Bookker session"
+        try:
+            marker = json.loads((state_dir / "keepalive-sign-in.json").read_bytes())
+        except (FileNotFoundError, ValueError):
+            marker = None
+        if marker == {"generation": generation}:
+            return "The last session check needs a new sign-in"
+        if (state_dir / f"expiry-{generation}.json").exists():
+            return "A parking release found the session signed out"
+    except OSError:
+        return None
+    return None
 
 
 def alert_expiry(session, generation, occurrence, make_mail):

@@ -284,5 +284,62 @@ class DailyDisplayTests(unittest.TestCase):
         self.assertIn(unknown, self.visit()[0])
 
 
+class SignInBannerTests(unittest.TestCase):
+    """The page links to phone renewal exactly when the worker's markers say a sign-in is needed."""
+
+    RENEWAL = "https://host.tailnet.ts.net:8765"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name)
+        self.display = self.state / "display"
+        self.display.mkdir()
+        self.session = self.state / "session.json"
+        write_json(self.session, {"cookies": [], "origins": []})
+        clock = patch.object(display, "madrid_now", return_value=SATURDAY)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def page(self, renewal=RENEWAL):
+        conn = OfflineConnection(b"GET / HTTP/1.0\r\n\r\n")
+        display.DisplayHandler(conn, ("127.0.0.1", 50000), SimpleNamespace(
+            display_dir=self.display, state_dir=self.state, renewal=renewal))
+        return bytes(conn.response).split(b"\r\n\r\n", 1)[1].decode()
+
+    def assert_banner(self, page, reason):
+        self.assertIn(reason, page)
+        self.assertIn(f'<a class="renew" href="{self.RENEWAL}/">Renew sign-in</a>', page)
+
+    def test_healthy_session_shows_only_the_footer_link(self):
+        page = self.page()
+        self.assertNotIn('class="renew"', page)
+        self.assertIn(f'<a href="{self.RENEWAL}/">Renew Bookker sign-in</a>', page)
+
+    def test_check_marker_shows_the_banner_until_a_new_sign_in_replaces_the_session(self):
+        from parking_notify import session_generation
+
+        write_json(self.state / "keepalive-sign-in.json", {"generation": session_generation(self.session)})
+        self.assert_banner(self.page(), "The last session check needs a new sign-in")
+        self.session.unlink()
+        write_json(self.session, {"cookies": [], "origins": [], "renewed": True})
+        self.assertNotIn('class="renew"', self.page())
+
+    def test_release_marker_and_missing_session_show_the_banner(self):
+        from parking_notify import session_generation
+
+        write_json(self.state / f"expiry-{session_generation(self.session)}.json", {"target_date": None})
+        self.assert_banner(self.page(), "A parking release found the session signed out")
+        self.session.unlink()
+        self.assert_banner(self.page(), "No saved Bookker session")
+
+    def test_without_a_renewal_address_the_banner_still_warns(self):
+        self.session.unlink()
+        page = self.page(renewal=None)
+        self.assertIn("No saved Bookker session", page)
+        self.assertIn("Open the Bookker renewal page on the tailnet.", page)
+        self.assertNotIn("href=", page)
+
+
 if __name__ == "__main__":
     unittest.main()

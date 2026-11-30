@@ -3,6 +3,8 @@ Description=Bookker daily parking display
 
 [Service]
 WorkingDirectory=%h/workspace/code/bookkerBot
+# BOOKKER_RENEWAL_URL: the page links to phone renewal when a sign-in is needed.
+EnvironmentFile=-%h/.config/bookker/phone.env
 # Standard library only, so the system interpreter serves the page.
 ExecStart=/usr/bin/python3 -B parking_display.py serve --display-dir=%S/bookker-parking-display
 UMask=0077

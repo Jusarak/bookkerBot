@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import parking_desk
+from parking_notify import renewal_origin, sign_in_needed
 from bookker_common import MADRID, write_json
 from parking_schedule import ZONE
 
@@ -199,6 +200,8 @@ def map_url(snapshot, plan):
 CAR_ICON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11l1.6-4.2A2 2 0 0 1 8.5 5.5h7a2 2 0 0 1 '
             '1.9 1.3L19 11m-14 0h14m-14 0a2 2 0 0 0-2 2v3h18v-3a2 2 0 0 0-2-2M6 16v2m12-2v2"/>'
             '<circle cx="7.5" cy="13.5" r=".6"/><circle cx="16.5" cy="13.5" r=".6"/></svg>')
+KEY_ICON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/>'
+            '<path d="M11 12l8-8m-3 3l2 2m-4 0l1.5 1.5"/></svg>')
 DESK_ICON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h18M5 9v10m14-10v10M5 14h5M9 4h6v5H9z"/>'
              '</svg>')
 
@@ -246,6 +249,10 @@ STYLE = """
   @keyframes pulse { from { transform: scale(1); opacity: .9; } to { transform: scale(2.6); opacity: 0; } }
   @media (prefers-reduced-motion: reduce) { .marker::after { animation: none; opacity: 0; } }
   footer { padding: 0 .25rem; font-size: .85rem; color: var(--muted); }
+  footer a { color: var(--muted); }
+  .renew { display: inline-block; margin-top: .9rem; padding: .6rem 1rem; border-radius: 10px;
+           background: var(--warn); color: var(--card); font-weight: 650; text-decoration: none; }
+  .renew:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
   footer p { margin: 0; }
   .alert { color: var(--warn); font-weight: 600; margin-top: .2rem; }
 """
@@ -256,7 +263,18 @@ def card(kind, icon, tone, pill, body):
             f'<span class="kind">{kind}</span><span class="pill">{pill}</span></div>{body}</section>')
 
 
-def render_page(snapshot, now):
+def sign_in_card(reason, renewal):
+    if not reason:
+        return ""
+    body = f'<p class="detail">{escape(reason)}. Approve a new sign-in before the next release.</p>'
+    if renewal:
+        body += f'<a class="renew" href="{escape(renewal)}/">Renew sign-in</a>'
+    else:
+        body += '<p class="detail">Open the Bookker renewal page on the tailnet.</p>'
+    return card("Bookker sign-in", KEY_ICON, "warn", "Needed", body)
+
+
+def render_page(snapshot, now, *, sign_in=None, renewal=None):
     day = now.date()
     date_label = f"{day:%A}, {day.day} {day:%B %Y}"
     failed = bool(snapshot.get("failed"))
@@ -304,6 +322,7 @@ def render_page(snapshot, now):
     else:
         tone, pill, desk_text = "none", "None", f"No booking for desk {parking_desk.CODE} today"
     desk_card = card("Desk", DESK_ICON, tone, pill, f'<p class="detail">{desk_text}</p>')
+    renew_link = f'<p><a href="{escape(renewal)}/">Renew Bookker sign-in</a></p>' if renewal else ""
 
     return f"""<!doctype html>
 <html lang="en">
@@ -318,9 +337,10 @@ def render_page(snapshot, now):
     <p class="eyebrow">Today's parking</p>
     <h1><time datetime="{day.isoformat()}">{date_label}</time></h1>
   </header>
+  {sign_in_card(sign_in, renewal)}
   {parking}
   {desk_card}
-  <footer>{verification}</footer>
+  <footer>{verification}{renew_link}</footer>
 </main>
 </html>"""
 
@@ -340,7 +360,10 @@ class DisplayHandler(BaseHTTPRequestHandler):
         snapshot = todays_snapshot(self.server.display_dir, now)
         if self.path == "/":
             status, content_type = 200, "text/html; charset=utf-8"
-            body = render_page(snapshot, now).encode("utf-8")
+            state_dir = getattr(self.server, "state_dir", None)
+            reason = sign_in_needed(state_dir) if state_dir else None
+            body = render_page(snapshot, now, sign_in=reason,
+                               renewal=getattr(self.server, "renewal", None)).encode("utf-8")
         else:
             booking = snapshot.get("booking") or {}
             plan = booking.get("map")
@@ -371,6 +394,8 @@ def main(argv=None):
     refresh_parser = commands.add_parser("refresh")
     refresh_parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"))
     serve_parser = commands.add_parser("serve")
+    serve_parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"),
+                              help="Worker state, read only for sign-in markers and the session file's metadata")
     for command in (refresh_parser, serve_parser):
         command.add_argument("--display-dir", type=Path, default=DISPLAY_DIR)
     args = parser.parse_args(argv)
@@ -378,6 +403,11 @@ def main(argv=None):
         return refresh(args.state_dir, args.display_dir)
     with ThreadingHTTPServer(("127.0.0.1", 8504), DisplayHandler) as server:
         server.display_dir = args.display_dir
+        server.state_dir = args.state_dir
+        try:
+            server.renewal = renewal_origin()
+        except ValueError:
+            server.renewal = None
         server.serve_forever()
 
 

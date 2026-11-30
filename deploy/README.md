@@ -369,6 +369,15 @@ start the refresh service manually. The page checks the Madrid date on every
 request and shows the age of same-day data if the refresh fails. An empty day
 requires a readable Bookings list.
 
+When a phone sign-in is needed, the page shows a **Bookker sign-in** card at
+the top with a **Renew sign-in** button. The button links to `BOOKKER_RENEWAL_URL`
+from `~/.config/bookker/phone.env`, which the server unit loads. The footer
+always links there too. That covers the case where email alerts cannot be
+delivered. On every request the server reads only the worker's sign-in
+markers: `keepalive-sign-in.json` from the session check, and `expiry-*.json`
+from a release. It also reads the session file's metadata, never its contents.
+A new sign-in replaces the session file and clears the card.
+
 The refresh shares that day's Bookings rows with the desk check. The page
 shows the verified CS04/13 booking as text, even when there is no parking.
 A refresh reflects a moved or cancelled desk. A failed desk check leaves the
