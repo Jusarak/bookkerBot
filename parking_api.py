@@ -141,6 +141,24 @@ class Identity:
         return body
 
 
+def parking_floor(access, building, floor):
+    """Resolve the named parking floor on the named building from account access."""
+    buildings = [item for item in access.get("buildings", []) if item.get("name") == building]
+    if len(buildings) != 1:
+        raise ApiProblem("Bookker did not expose exactly one building and floor with those names.")
+    site = buildings[0]
+    floors = [item for item in access.get("floors", [])
+              if item.get("name") == floor and item.get("buildingId") == site["id"]]
+    if len(floors) != 1:
+        raise ApiProblem("Bookker did not expose exactly one building and floor with those names.")
+    level = floors[0]
+    parking = [item for item in access.get("subcategories", [])
+               if item.get("category") == "PARKING" and item["id"] in (level.get("subcategoryIds") or [])]
+    if len(parking) != 1 or level.get("type") != "PARKING":
+        raise ApiProblem("The named floor does not expose exactly one parking subcategory.")
+    return site, level, parking[0]
+
+
 class ApiSession:
     """Issues Bookker API calls from the warmed page with the app's own headers."""
 
@@ -164,16 +182,7 @@ class ApiSession:
 
     def identity(self, building, floor, *, timeout=15_000):
         access = self.call(ACCESS_PATH, timeout=timeout)
-        buildings = [item for item in access.get("buildings", []) if item.get("name") == building]
-        floors = [item for item in access.get("floors", [])
-                  if item.get("name") == floor and buildings and item.get("buildingId") == buildings[0]["id"]]
-        if len(buildings) != 1 or len(floors) != 1:
-            raise ApiProblem("Bookker did not expose exactly one building and floor with those names.")
-        site, level = buildings[0], floors[0]
-        parking = [item for item in access.get("subcategories", [])
-                   if item.get("category") == "PARKING" and item["id"] in (level.get("subcategoryIds") or [])]
-        if len(parking) != 1 or level.get("type") != "PARKING":
-            raise ApiProblem("The named floor does not expose exactly one parking subcategory.")
+        site, level, parking = parking_floor(access, building, floor)
         rule = site.get("parkingRule") or {}
         shifts = tuple(sorted((shift["startMs"], shift["endMs"]) for shift in rule.get("shifts") or ()))
         vehicles = [vehicle for vehicle in self.call(VEHICLES_PATH, timeout=timeout).get("vehicles", [])
@@ -186,7 +195,7 @@ class ApiSession:
                       and item.get("visible") is not False)
         if not slots:
             raise ApiProblem("Bookker listed no active parking slots on the named floor.")
-        return Identity(building=site["id"], floor=level["id"], subcategory=parking[0]["id"],
+        return Identity(building=site["id"], floor=level["id"], subcategory=parking["id"],
                         vehicle=vehicles[0]["vehicleId"] if vehicles else None,
                         zone=site.get("timezone") or "Europe/Madrid", shifts=shifts, slots=slots)
 
@@ -218,9 +227,12 @@ class ApiSession:
         Bookker treats rangeEndDate as exclusive, so a same-day range returns
         nothing. Ask for the day after the last date the caller wants.
         """
-        from datetime import timedelta
         path = BOOKINGS_PATH.format(start=first.isoformat(), end=(last + timedelta(days=1)).isoformat())
-        return self.call(path, timeout=timeout).get("userIsOrganizer") or []
+        data = self.call(path, timeout=timeout)
+        rows = data.get("userIsOrganizer") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ApiProblem("Bookker did not return a bookings list.")
+        return rows
 
     def cancel(self, booking, *, timeout=15_000):
         """Delete one reservation by the id its create returned."""
