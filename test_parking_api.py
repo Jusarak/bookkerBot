@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import parking_api
+import parking_desk
 import parking_fanout
 import parking_release
 from parking_api import ApiProblem, Identity, classify, listed_slots, message_code, parking_on
@@ -78,8 +79,11 @@ def desk_window(day):
     return int(first.timestamp() * 1000), int((first + timedelta(days=1)).timestamp() * 1000)
 
 
-def desk_row(day, *, resource=DESK_RESOURCE, status="PENDING"):
+def desk_row(day, *, resource=DESK_RESOURCE, status="PENDING", stored_end=True):
+    """A desk row as Bookker lists it: a whole day ends at 23:45, its last 15-minute slot."""
     start, end = desk_window(day)
+    if stored_end:
+        end -= parking_desk.STORED_END_SLACK_MS
     return {"id": "fixture-desk-booking", "startDate": start, "endDate": end, "status": status,
             "resourceType": "STANDARD",
             "resource": {"id": resource, "name": "DESK  CS04/13", "floor": {"id": DESK_FLOOR},
@@ -669,6 +673,18 @@ class DirectReleaseTests(unittest.TestCase):
         self.assertFalse(pending.exists())
         self.assertEqual(self.existing[0], parking[0])
         self.assertEqual((len(self.desk_submissions), self.creates, self.cancelled), (1, [], []))
+
+    def test_desk_match_accepts_the_stored_and_the_sent_whole_day_end_only(self):
+        self.existing = self.rows({"sc-08"})
+        for row, expected in ((desk_row(self.target), "booked"),
+                              (desk_row(self.target, stored_end=False), "booked"),
+                              ({**desk_row(self.target), "endDate": desk_window(self.target)[1] - 30 * 60_000},
+                               "conflict")):
+            with self.subTest(end=row["endDate"] - desk_window(self.target)[1]):
+                self.existing = self.rows({"sc-08"}) + [row]
+                _, lines = self.run_entry()
+                self.assertEqual(self.desk_outcome(lines), [(expected, 0)])
+        self.assertEqual(self.desk_submissions, [])
 
     def test_refused_desk_clears_its_guard_and_a_later_run_submits_again(self):
         pending = self.state / f"{self.target}.desk-cs04-13-pending.json"

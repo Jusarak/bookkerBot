@@ -19,6 +19,9 @@ FREE_PATH = "/api/v1/users/me/buildings/{building}/floors/{floor}/workstations/s
 CREATE_PATH = "/api/v1/users/me/bookings/workstations/standard"
 BOOKED = {"PENDING", "CONFIRMED"}
 INACTIVE = {"CANCELLED", "EXPIRED", "FINISHED"}
+# Bookker stores a whole-day desk booking as ending at its last 15-minute slot,
+# 23:45, not at the next midnight the form sends. Seen on 2026-12-08.
+STORED_END_SLACK_MS = 15 * 60 * 1000
 DESK_TYPES = {"DESK", "WORKSTATION", "FIXED_WORKSTATION"}
 OTHER_TYPES = {"PARKING", "SPACE", "DINNING_AREA"}
 
@@ -126,7 +129,7 @@ def exact_booking(rows, offer):
         if (not floor or status not in BOOKED or not row.get("id")
                 or type(start) is not int or type(end) is not int or end <= start):
             unverified = True
-        elif (start, end) == (offer.start, offer.end):
+        elif start == offer.start and end in (offer.end, offer.end - STORED_END_SLACK_MS):
             return True
     if unverified:
         raise ApiProblem("Bookker returned a row that could not be verified against the target desk.")
