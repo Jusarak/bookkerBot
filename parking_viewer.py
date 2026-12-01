@@ -17,6 +17,11 @@ from parking_api import (
 
 WIDTH, HEIGHT = 420, 690
 PROBE_ATTEMPTS, PROBE_INTERVAL_MS = 25, 200
+# Once the SPA's 24-hour Microsoft refresh token lapses, the app bounces through
+# Microsoft's authorize endpoint and back without a prompt (seen 2026-12-01).
+MICROSOFT_TRANSIT_MS = 15_000
+MICROSOFT_PROMPT = ('input:not([type="hidden"]):visible, #tilesHolder:visible, '
+                    '[data-test-id="accountList"]:visible')
 KEYS = {"Backspace", "Enter", "Tab"}
 PRIVATE_FIELDS = ('input:not([type]), input:is([type=email], [type=password], [type=text], '
                   '[autocomplete=username], [autocomplete=current-password]), textarea, [contenteditable=true]')
@@ -135,6 +140,37 @@ class BrowserViewer:
         await self.stack.aclose()
 
 
+async def microsoft_prompt(page):
+    """Whether Microsoft is asking a person for something, not just redirecting.
+
+    A silent single sign-on passes through authorize pages that only carry hidden
+    form fields. An email, password, code or account choice shows a visible one.
+    """
+    try:
+        return await page.locator(MICROSOFT_PROMPT).count() > 0
+    except Exception:
+        return False
+
+
+async def await_headers(page, capture, bookker_ms):
+    """Wait for an authenticated call while on Bookker, following Microsoft redirects.
+
+    Raises SignInRequired as soon as Microsoft shows a prompt, or when a Microsoft
+    page has not handed back within MICROSOFT_TRANSIT_MS.
+    """
+    on_bookker = on_microsoft = 0
+    while not capture.headers:
+        if same_origin(page.url, MICROSOFT):
+            if await microsoft_prompt(page) or on_microsoft >= MICROSOFT_TRANSIT_MS:
+                raise SignInRequired
+            on_microsoft += PROBE_INTERVAL_MS
+        elif on_bookker >= bookker_ms:
+            return
+        else:
+            on_bookker += PROBE_INTERVAL_MS
+        await page.wait_for_timeout(PROBE_INTERVAL_MS)
+
+
 async def resume_login(page, email):
     """Enter the saved account's email on Bookker's login page after its idle logout.
 
@@ -169,19 +205,10 @@ async def validate_session(base_url, state):
         context.on("request", capture.seen)
         page = await context.new_page()
         await page.goto(base_url, wait_until="domcontentloaded", timeout=15_000)
-        for _ in range(PROBE_ATTEMPTS):
-            if same_origin(page.url, MICROSOFT):
-                raise SignInRequired
-            if capture.headers:
-                break
-            await page.wait_for_timeout(PROBE_INTERVAL_MS)
+        await await_headers(page, capture, PROBE_ATTEMPTS * PROBE_INTERVAL_MS)
         if not capture.headers and await resume_login(page, saved_account_email(state)):
-            # Bookker's idle logout. Microsoft may pass through silently, so only
-            # a sign-in page that remains at the end means a real sign-in is needed.
-            for _ in range(RELOGIN_TIMEOUT_MS // PROBE_INTERVAL_MS):
-                if capture.headers:
-                    break
-                await page.wait_for_timeout(PROBE_INTERVAL_MS)
+            # Bookker's idle logout: its login page re-establishes the session.
+            await await_headers(page, capture, RELOGIN_TIMEOUT_MS)
         if not capture.headers:
             if same_origin(page.url, MICROSOFT):
                 raise SignInRequired

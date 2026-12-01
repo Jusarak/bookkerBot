@@ -804,8 +804,13 @@ release after a quiet spell starts on Bookker's login page. The checker and the
 worker then enter the saved account's email on that page, and Bookker
 re-establishes the session from the same Microsoft sign-in. On 30 November this
 completed without any Microsoft page. They never type a password or act on a
-Microsoft page. If Microsoft asks for anything, the check reports
-`sign_in_required` and sends the renewal email.
+Microsoft page. Once the web app's 24-hour Microsoft refresh token lapses, the
+app bounces through Microsoft's authorize page and back with no prompt, using
+the persistent Microsoft sign-in. This was verified on 1 December. The check
+follows such a bounce for up to 15 seconds. Only a visible Microsoft field or
+account list, or a bounce that does not return, means a person must sign in.
+The check then reports `sign_in_required`, sends the renewal email and shows
+the sign-in card on the display.
 
 Install the guarded booking service and the retry-capable keepalive service
 before switching the keepalive calendar. The keepalive timeout is six minutes.

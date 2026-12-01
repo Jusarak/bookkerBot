@@ -353,20 +353,44 @@ class MobileEntryPointTests(unittest.TestCase):
 
         self.run_mobile(scenario, fake=fake)
 
-    def test_missing_bookker_headers_are_retryable_and_entra_redirect_is_immediate(self):
-        for location, expected in ((BOOKKER, parking_viewer.SignInIncomplete),
-                                   (parking_viewer.MICROSOFT + "/fixture", parking_viewer.SignInRequired)):
-            with self.subTest(location=location):
+    def test_missing_bookker_headers_are_retryable_and_entra_prompt_is_immediate(self):
+        microsoft = parking_viewer.MICROSOFT + "/fixture"
+        transit = parking_viewer.MICROSOFT_TRANSIT_MS // parking_viewer.PROBE_INTERVAL_MS
+        for location, prompts, expected, waits in (
+                (BOOKKER, 0, parking_viewer.SignInIncomplete, None),
+                (microsoft, 1, parking_viewer.SignInRequired, 0),
+                (microsoft, 0, parking_viewer.SignInRequired, transit)):
+            with self.subTest(location=location, prompts=prompts):
                 fake = FakePlaywright()
                 fake.verified_page.url = location
+                fake.verified_page.locator = Mock(return_value=Mock(count=AsyncMock(return_value=prompts)))
                 with (patch.dict(sys.modules, fake.modules),
                       patch.object(fake, "next_browser", return_value=fake.validation_browser),
                       self.assertRaises(expected) as caught):
                     asyncio.run(parking_viewer.validate_session(BOOKKER, BAD))
                 self.assertIs(type(caught.exception), expected)
-                if expected is parking_viewer.SignInRequired:
-                    fake.verified_page.wait_for_timeout.assert_not_called()
+                if waits is not None:
+                    self.assertEqual(fake.verified_page.wait_for_timeout.await_count, waits)
                 fake.validation_browser.close.assert_awaited_once()
+
+    def test_silent_microsoft_redirect_is_followed_back_to_bookker(self):
+        fake = FakePlaywright()
+        fake.verified_page.url = parking_viewer.MICROSOFT + "/common/oauth2/v2.0/authorize"
+        fake.verified_page.locator = Mock(return_value=Mock(count=AsyncMock(return_value=0)))
+        handlers = []
+        fake.fresh.on = lambda event, handler: handlers.append(handler)
+
+        async def redirect_back(_ms):
+            # Microsoft hands back to Bookker, whose app then makes an authenticated call.
+            fake.verified_page.url = BOOKKER
+            for handler in handlers:
+                handler(SimpleNamespace(url=parking_api.API_ORIGIN + "/api/v1/users/me", headers=dict(API_HEADERS)))
+
+        fake.verified_page.wait_for_timeout.side_effect = redirect_back
+        with (patch.dict(sys.modules, fake.modules),
+              patch.object(fake, "next_browser", return_value=fake.validation_browser)):
+            asyncio.run(parking_viewer.validate_session(BOOKKER, BAD))
+        fake.verified_page.evaluate.assert_awaited_once()
 
     def test_cancel_during_validation_closes_both_contexts_without_installing(self):
         fake = FakePlaywright()
