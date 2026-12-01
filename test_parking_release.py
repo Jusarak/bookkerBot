@@ -118,7 +118,7 @@ class PreflightTimerTests(unittest.TestCase):
         fires = {datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc) for stamp in stamps}
         return sorted(fire for fire in fires if fire < end)
 
-    def test_installed_timer_has_five_current_madrid_starts(self):
+    def test_installed_timer_has_seven_current_madrid_starts(self):
         timer = self.timer(PRODUCTION)
         deployed = Path(__file__).with_name("deploy") / "user" / "bookker-keepalive.timer"
         self.assertEqual(timer, deployed.read_text())
@@ -126,7 +126,8 @@ class PreflightTimerTests(unittest.TestCase):
         start = datetime(2026, 11, 30, tzinfo=timezone.utc)
         fires = self.next_fires(timer, start, start + timedelta(days=7))
         self.assertEqual([fire.astimezone(ZONE).strftime("%a %H:%M") for fire in fires],
-                         ["Mon 19:00", "Tue 06:00", "Wed 19:00", "Thu 06:00", "Sun 12:00"])
+                         ["Mon 19:00", "Tue 06:00", "Tue 19:00", "Wed 06:00", "Wed 19:00", "Thu 06:00",
+                          "Sun 12:00"])
 
     def test_changed_monday_policy_uses_previous_week_and_coalesces_maintenance(self):
         policy = replace(PRODUCTION, release_time=time(0), parking_weekdays=(0,))

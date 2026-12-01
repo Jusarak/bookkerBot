@@ -173,7 +173,7 @@ class Schedule:
 # in batches of `batch`, preferring the slot numbers in preferred_slots.
 PRODUCTION = Schedule(
     release_time=time(7),
-    parking_weekdays=(1, 3),  # Tuesday and Thursday
+    parking_weekdays=(1, 2, 3),  # Tuesday, Wednesday and Thursday
     building="NEWTON",
     floor="Parking Superficie C",
 )

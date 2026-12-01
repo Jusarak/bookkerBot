@@ -545,7 +545,7 @@ four choices before installation.
   floor above has refused. It defaults to `("Parking Torres Quevedo",)`. Use an
   empty tuple to stay on one floor. A floor may not list itself.
 
-The checked-in policy books **Tuesdays and Thursdays** with a `07:00:00` Madrid
+The checked-in policy books **Tuesdays, Wednesdays and Thursdays** with a `07:00:00` Madrid
 release. Change `parking_weekdays` for other days and regenerate both timers.
 
 The worker takes the target date from the intended Madrid release date plus seven calendar days,
