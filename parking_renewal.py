@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 import struct
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from importlib import import_module
 from pathlib import Path
@@ -15,7 +16,7 @@ from time import monotonic
 from uuid import uuid4
 
 from bookker_common import write_json
-from parking_notify import renewal_origin
+from parking_notify import record_sign_in, renewal_origin
 from parking_session import session_lock
 from parking_viewer import HEIGHT, KEYS, WIDTH, SignInIncomplete, validate_session
 
@@ -89,6 +90,7 @@ class Renewal:
                     with session_lock(self.session.with_suffix(".lock"), nonblocking=True) as acquired:
                         if acquired:
                             write_json(self.session, verified)
+                            record_sign_in(self.session.parent, datetime.now(timezone.utc))
                             break
                     await asyncio.sleep(0.25)
                 result = "verified"

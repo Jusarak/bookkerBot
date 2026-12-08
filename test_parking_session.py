@@ -13,7 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import parking_session
 from bookker_common import write_json
-from parking_notify import session_generation
+import parking_notify
+from parking_notify import record_sign_in, renewal_due, session_generation, sign_in_needed
 from parking_renewal import MobileServer
 from parking_viewer import SignInIncomplete, SignInRequired
 
@@ -230,3 +231,42 @@ class PhoneSocketTests(unittest.TestCase):
                 peer.getsockopt.return_value = struct.pack("3i", 123, uid, uid)
                 self.assertEqual(server.verify_request(peer, ""), uid == 0)
                 peer.getsockopt.assert_called_with(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+
+class SignInAgeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        write_json(self.state / "session.json", {"cookies": [], "origins": []})
+        self.signed_in = datetime(2026, 12, 8, 20, 25, tzinfo=timezone.utc)
+
+    def test_unrecorded_sign_in_never_warns(self):
+        self.assertIsNone(renewal_due(self.state, self.signed_in + timedelta(days=30)))
+        self.assertIsNone(sign_in_needed(self.state, self.signed_in + timedelta(days=30)))
+
+    def test_warns_a_day_before_the_seven_day_lapse(self):
+        record_sign_in(self.state, self.signed_in)
+        lapse = self.signed_in + timedelta(days=7)
+        self.assertIsNone(renewal_due(self.state, lapse - timedelta(days=1, seconds=1)))
+        self.assertIsNone(sign_in_needed(self.state, lapse - timedelta(days=1, seconds=1)))
+        self.assertEqual(renewal_due(self.state, lapse - timedelta(days=1)), lapse)
+        self.assertIn("Tue 15 Dec 21:25", sign_in_needed(self.state, lapse - timedelta(hours=2)))
+        self.assertEqual(renewal_due(self.state, lapse + timedelta(days=2)), lapse)
+
+    def test_keepalive_mails_renewal_due_once_per_sign_in(self):
+        record_sign_in(self.state, datetime.now(timezone.utc) - timedelta(days=6, hours=1))
+        mailer = Mock()
+        mailer.return_value.message.return_value = "mail"
+        visit = AsyncMock(return_value={"cookies": [], "origins": []})
+        lines = []
+        with patch.object(parking_session, "validate_session", visit), \
+                patch.object(parking_session, "RenewalMail", mailer), \
+                patch.object(parking_session, "release_has_priority", return_value=False), \
+                patch("builtins.print", side_effect=lambda line, **_: lines.append(json.loads(line))):
+            for _ in range(2):
+                self.assertEqual(parking_session.main(["--state-dir", str(self.state)]), 0)
+        self.assertEqual([line["outcome"] for line in lines], ["active", "active"])
+        self.assertEqual([line["renewal_alert"] for line in lines], ["sent", "suppressed"])
+        self.assertTrue(all("renewal_due" in line for line in lines))
+        mailer.return_value.send.assert_called_once_with("mail")
+

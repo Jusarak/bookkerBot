@@ -11,8 +11,8 @@ the Bookings readback and the deletion of any duplicate.
 
 ## Phone sign-in and session keepalive
 
-The user timer visits Bookings 12 and 1 elapsed hours before each scheduled
-release and on Sundays at noon in Madrid. It saves any updated session data
+The user timer visits Bookings every day at noon in Madrid, and 12 and 1
+elapsed hours before each scheduled release, so no day goes unchecked. It saves any updated session data
 that Bookker issues and closes the disposable browser after each check. A
 sign-in redirect pauses further visits until a new session is saved from the
 phone. Bookker and the organization's identity provider control when MFA is
@@ -67,8 +67,8 @@ To stop the checks, run `systemctl --user disable --now bookker-keepalive.timer`
 ### Never signing in at dawn
 
 Keepalive sends the renewal mail when it first sees a sign-in redirect. The
-mail names the next scheduled release when there is one. The Sunday visit can
-send a renewal link even in weeks with no releases. The alert is claimed once
+mail names the next scheduled release when there is one. The daily noon visit
+can send a renewal link even in weeks with no releases. The alert is claimed once
 per installed session. A renewal makes the next expiry alertable again. The
 journal line carries both the check outcome and the `alert` result. The review
 observed a sliding ten-day Bookker cookie. Recovery via Entra after a long idle
@@ -115,6 +115,17 @@ Use `--no-alert` with `parking_session.py` to detect expiry without mailing.
 ```sh
 .venv/bin/python -B parking_session.py --no-alert
 ```
+
+### The seven-day Microsoft sign-in
+
+On 2026-12-07 Microsoft asked for a fresh interactive sign-in seven days after
+the 2026-11-30 phone sign-in, although keepalive had used the session 31 hours
+earlier and had already recovered from a 78-hour idle gap. Use does not extend
+that limit, so it is most likely the tenant's sign-in frequency. The phone
+renewal and `save-session` record the sign-in time in `signed-in.json`. From
+six days after it, keepalive logs `renewal_due` with the expected lapse, mails
+once per sign-in (`renewal_alert`), and the parking display shows the renewal
+card. Renew then, before a release meets the lapsed session.
 
 Ways to make the sign-in itself rarer or shorter, in the order worth trying:
 
@@ -786,7 +797,7 @@ window. Save the previous checkout revision and installed units before
 replacing them. On every edit to `PRODUCTION`, regenerate both calendars from
 that same checkout. The checked-in user timer is generated from the current
 policy. If releases are disabled, stop the booking timer for that policy and
-leave Sunday maintenance scheduled. The booking generator requires an enabled
+leave the daily noon check scheduled. The booking generator requires an enabled
 policy.
 
 ```sh
@@ -955,10 +966,16 @@ the reviewed form and submit nothing.
 production state directory. This test's intents are keyed by its own target
 date, so they do not collide with a production run.
 
-The worked example below is the planned Saturday 2026-12-05 test: a 07:00:00
+`live-test` refuses an instant whose parking date falls on a Saturday or
+Sunday unless `--allow-weekend` is passed: the 2026-12-05 test below parked
+on Saturday 2026-12-12, and the desk follow-up added afterwards booked a desk
+for that Saturday too. Every real run also books the desk, so cancel both
+afterwards if the date is not wanted.
+
+The worked example below is that Saturday 2026-12-05 test: a 07:00:00
 Madrid release on NEWTON / Parking Superficie C, targeting Saturday 2026-12-12,
 submitting for real and keeping one reservation. Replace the instant and
-location for any other release.
+location for any other release, and add `--allow-weekend` only on purpose.
 
 Print the instants first and check them against Bookker's real release time.
 

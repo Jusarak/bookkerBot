@@ -168,6 +168,12 @@ class ApiSession:
                         **{name: value for name, value in headers.items() if name in FORWARDED}}
         missing = [name for name in FORWARDED if name not in self.headers]
         if missing:
+            from bookker_common import same_origin
+            from bookker_signin import MICROSOFT
+            # Left on Microsoft's sign-in, the session is signed out: report it as
+            # such so the release raises the renewal alert (missed on 2026-12-08).
+            if same_origin(page.url, MICROSOFT):
+                raise ApiProblem("The saved session is signed out: Microsoft asked for sign-in.", 401)
             raise ApiProblem("The warmed page did not expose Bookker's API headers.")
 
     def call(self, path, *, method="GET", body=None, timeout=15_000):

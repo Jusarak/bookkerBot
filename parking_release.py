@@ -18,7 +18,7 @@ from bookker_common import MADRID
 from parking_api import ACCESS_PATH, CONFIRMED, ApiProblem, ApiSession, capturing, open_signed_in, parking_floor
 import parking_desk
 from parking_fanout import ReleaseWindow, direct_release
-from parking_notify import RenewalMail, alert_expiry, session_generation
+from parking_notify import RenewalMail, alert_expiry, record_sign_in, session_generation
 from parking_schedule import (
     DEFAULT_FANOUT, EXAMPLE, MAX_FANOUT, PRODUCTION, Schedule, ZONE, render_preflight_timer, render_timer,
 )
@@ -301,6 +301,10 @@ def one_off(args, parser):
     occurrence = schedule.occurrence(args.at.date())
     if occurrence is None:
         parser.error("That Madrid wall time does not exist on that date. Choose another instant.")
+    # The 2026-12-05 test released on a Saturday and so parked on Saturday 12-12.
+    if occurrence.target.weekday() >= 5 and not args.allow_weekend:
+        parser.error(f"That instant parks on {occurrence.target:%A %Y-%m-%d}. "
+                     "Choose a weekday release, or pass --allow-weekend.")
     return schedule, occurrence
 
 
@@ -330,6 +334,8 @@ def main(argv=None):
     live.add_argument("--keep-duplicates", action="store_true",
                       help="Leave every accepted reservation in place for inspection")
     live.add_argument("--plan", action="store_true", help="Print the wake, release and target instants and exit")
+    live.add_argument("--allow-weekend", action="store_true",
+                      help="Allow a release whose parking date falls on a Saturday or Sunday")
     bookings = commands.add_parser("bookings", help="List the account's reservations")
     bookings.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"))
     bookings.add_argument("--from-date", type=iso_date, metavar="YYYY-MM-DD",
@@ -381,6 +387,7 @@ def main(argv=None):
         client = make_bookker_client(args.state_dir / "session.json")
         client.headless = False
         client.save_session()
+        record_sign_in(args.state_dir, datetime.now(timezone.utc))
         return 0
     if args.command == "notification-test":
         return notification_test()
@@ -393,6 +400,7 @@ def main(argv=None):
                      "release_at": occurrence.release.astimezone(ZONE).isoformat(),
                      "close_at": occurrence.close.astimezone(ZONE).isoformat(),
                      "target_date": occurrence.target.isoformat(),
+                     "target_weekday": f"{occurrence.target:%A}",
                      "submits": bool(args.confirm), "keep_duplicates": bool(args.keep_duplicates)})
             return 0
         return exit_code(*run_release(schedule, WallClock(), args.state_dir, make_bookker_client, journal,

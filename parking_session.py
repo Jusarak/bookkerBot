@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from bookker_common import write_json
-from parking_notify import RenewalMail, alert_expiry, session_generation
+from parking_notify import RenewalMail, alert_expiry, alert_renewal_due, renewal_due, session_generation
 from parking_schedule import PRODUCTION
 from parking_viewer import SignInRequired, validate_session
 
@@ -147,6 +147,14 @@ def main(argv=None):
     except Exception:
         # Browser errors may contain URLs or account data. Keep journal output private.
         outcome = "check_failed"
+    lapse = renewal_due(args.state_dir) if outcome in ("refreshed", "active") else None
+    if lapse is not None:
+        alert["renewal_due"] = lapse.isoformat()
+        if not args.no_alert:
+            try:
+                alert["renewal_alert"] = alert_renewal_due(args.state_dir, lapse, RenewalMail)
+            except OSError:
+                alert["renewal_alert"] = "state_error"
     print(json.dumps({"event": "session_keepalive", "outcome": outcome, **alert}), flush=True)
     return int(outcome == "check_failed")
 

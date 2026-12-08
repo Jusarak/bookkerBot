@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import parking_api
+import parking_notify
 import parking_renewal
 import parking_release
 import parking_viewer
@@ -350,6 +351,8 @@ class MobileEntryPointTests(unittest.TestCase):
                 self.assert_original()
             self.wait_phase("verified")
             self.assertEqual(json.loads(self.session.read_bytes()), GOOD)
+            # The sign-in age clock restarts only when a person signs in again.
+            self.assertIsNotNone(parking_notify.sign_in_lapse(self.session.parent))
 
         self.run_mobile(scenario, fake=fake)
 

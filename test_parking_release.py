@@ -109,7 +109,7 @@ class PreflightTimerTests(unittest.TestCase):
     def next_fires(self, timer, start, end):
         calendars = [line.partition("=")[2] for line in timer.splitlines() if line.startswith("OnCalendar=")]
         result = subprocess.run(
-            ["systemd-analyze", "calendar", f"--base-time={start:%Y-%m-%d %H:%M:%S} UTC", "--iterations=4",
+            ["systemd-analyze", "calendar", f"--base-time={start:%Y-%m-%d %H:%M:%S} UTC", "--iterations=8",
              *calendars],
             check=True, capture_output=True, text=True, env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
         )
@@ -118,7 +118,7 @@ class PreflightTimerTests(unittest.TestCase):
         fires = {datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc) for stamp in stamps}
         return sorted(fire for fire in fires if fire < end)
 
-    def test_installed_timer_has_seven_current_madrid_starts(self):
+    def test_installed_timer_checks_daily_and_before_each_release(self):
         timer = self.timer(PRODUCTION)
         deployed = Path(__file__).with_name("deploy") / "user" / "bookker-keepalive.timer"
         self.assertEqual(timer, deployed.read_text())
@@ -126,8 +126,11 @@ class PreflightTimerTests(unittest.TestCase):
         start = datetime(2026, 11, 30, tzinfo=timezone.utc)
         fires = self.next_fires(timer, start, start + timedelta(days=7))
         self.assertEqual([fire.astimezone(ZONE).strftime("%a %H:%M") for fire in fires],
-                         ["Mon 19:00", "Tue 06:00", "Tue 19:00", "Wed 06:00", "Wed 19:00", "Thu 06:00",
+                         ["Mon 12:00", "Mon 19:00", "Tue 06:00", "Tue 12:00", "Tue 19:00", "Wed 06:00",
+                          "Wed 12:00", "Wed 19:00", "Thu 06:00", "Thu 12:00", "Fri 12:00", "Sat 12:00",
                           "Sun 12:00"])
+        # No day goes unchecked, so a lapsed sign-in surfaces within a day.
+        self.assertLessEqual(max(b - a for a, b in zip(fires, fires[1:])), timedelta(days=1))
 
     def test_changed_monday_policy_uses_previous_week_and_coalesces_maintenance(self):
         policy = replace(PRODUCTION, release_time=time(0), parking_weekdays=(0,))
@@ -137,6 +140,7 @@ class PreflightTimerTests(unittest.TestCase):
         self.assertEqual(timer.count("OnCalendar="), 2)
         fires = self.next_fires(timer, first - timedelta(hours=2), occurrence.release)
         self.assertEqual(fires, [first, second])
+        self.assertIn("OnCalendar=*-*-* 12:00:00 Europe/Madrid", timer)
         self.assertEqual([fire.astimezone(ZONE).strftime("%a %H:%M") for fire in fires],
                          ["Sun 12:00", "Sun 23:00"])
 
@@ -147,15 +151,18 @@ class PreflightTimerTests(unittest.TestCase):
                     policy = replace(PRODUCTION, release_time=release_time, parking_weekdays=(6,))
                     start = datetime.combine(day - timedelta(days=1), time(9), timezone.utc)
                     end = start + timedelta(days=2)
-                    maintenance = datetime.combine(day, time(12), ZONE).astimezone(timezone.utc)
-                    expected = {maintenance}
+                    expected = {datetime.combine(start.date() + timedelta(days=offset), time(12), ZONE)
+                                .astimezone(timezone.utc) for offset in range(3)}
+                    expected = {noon for noon in expected if start <= noon < end}
                     occurrence = policy.occurrence(day)
                     if occurrence:
                         expected.update(occurrence.release - offset for offset in PREFLIGHT_OFFSETS)
                     self.assertEqual(self.next_fires(self.timer(policy), start, end), sorted(expected))
 
-    def test_disabled_release_still_fires_at_madrid_noon(self):
+    def test_disabled_release_still_fires_daily_at_madrid_noon(self):
         policy = replace(PRODUCTION, building=None)
         start = datetime(2026, 3, 27, tzinfo=timezone.utc)
-        self.assertEqual(self.next_fires(self.timer(policy), start, start + timedelta(days=8)),
-                         [datetime(2026, 3, 29, 10, tzinfo=timezone.utc)])
+        # Noon is 11:00 UTC before Madrid's 03-29 change and 10:00 UTC from that day on.
+        self.assertEqual(self.next_fires(self.timer(policy), start, start + timedelta(days=4)),
+                         [datetime(2026, 3, 27, 11, tzinfo=timezone.utc), datetime(2026, 3, 28, 11, tzinfo=timezone.utc),
+                          datetime(2026, 3, 29, 10, tzinfo=timezone.utc), datetime(2026, 3, 30, 10, tzinfo=timezone.utc)])

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -152,6 +152,20 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(listed_slots(rows, ident, date(2026, 12, 7)), {"sc-08": "keep"})
         self.assertTrue(parking_on(rows[0], ident, date(2026, 12, 7)))
         self.assertFalse(parking_on(rows[3], ident, date(2026, 12, 7)))
+
+
+class SignedOutWarmupTests(unittest.TestCase):
+    def test_missing_headers_on_microsoft_sign_in_is_an_expired_session(self):
+        # 2026-12-08: the release stopped here as a plain error, so no renewal alert went out.
+        page = Mock(url="https://login.microsoftonline.com/common/oauth2/v2.0/authorize")
+        with self.assertRaises(ApiProblem) as raised:
+            parking_api.ApiSession(page, {})
+        self.assertTrue(raised.exception.expired)
+
+    def test_missing_headers_on_bookker_stay_a_retryable_error(self):
+        with self.assertRaises(ApiProblem) as raised:
+            parking_api.ApiSession(Mock(url="https://webapp.bookkercorp.com/"), {})
+        self.assertFalse(raised.exception.expired)
 
 
 class OrderingTests(unittest.TestCase):
@@ -707,18 +721,29 @@ class DirectReleaseTests(unittest.TestCase):
                 self.assertFalse(pending.exists())
                 self.assertEqual((self.creates, self.cancelled), ([], []))
 
+    def test_live_test_refuses_a_weekend_parking_date(self):
+        # The 2026-12-05 live test released on a Saturday and parked on Saturday 12-12.
+        cli = ("--at", "2026-12-05T07:00:00", "--building", "NEWTON", "--floor", "Parking Superficie C",
+               "--confirm")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as refused:
+            parking_release.main(["live-test", "--state-dir", str(self.state), *cli])
+        self.assertEqual(refused.exception.code, 2)
+        self.assertIn("Saturday 2026-12-12", stderr.getvalue())
+        self.assertEqual(self.creates, [])
+
     def test_operator_chosen_release_and_existing_dates_use_the_parking_date(self):
-        self.occurrence = Schedule(time(7), (5,), "NEWTON", "Parking Superficie C").occurrence(date(2026, 12, 5))
+        self.occurrence = Schedule(time(7), (4,), "NEWTON", "Parking Superficie C").occurrence(date(2026, 12, 4))
         self.target = self.occurrence.target
         self.existing = self.rows({"sc-08"})
-        cli = ("--at", "2026-12-05T07:00:00", "--building", "NEWTON",
+        cli = ("--at", "2026-12-04T07:00:00", "--building", "NEWTON",
                "--floor", "Parking Superficie C", "--fanout", "1")
         _, lines = self.run_entry(*cli, command="live-test")
         self.assertEqual(self.desk_outcome(lines), [])
         self.assertEqual(self.desk_submissions, [])
         _, lines = self.run_entry(*cli, "--confirm", command="live-test")
         self.assertEqual(self.desk_outcome(lines), [("booked", 1)])
-        self.assertEqual(self.desk_submissions[0][1], date(2026, 12, 12))
+        self.assertEqual(self.desk_submissions[0][1], date(2026, 12, 11))
 
         self.existing = self.rows({"tq-08"})
         _, lines = self.run_entry("--to-date", str(self.target), command="reconcile-desks")
