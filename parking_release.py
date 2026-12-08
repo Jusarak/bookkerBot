@@ -15,7 +15,10 @@ from pathlib import Path
 
 from bookker_bot import BookkerClient
 from bookker_common import MADRID
-from parking_api import ACCESS_PATH, CONFIRMED, ApiProblem, ApiSession, capturing, open_signed_in, parking_floor
+from parking_api import (
+    ACCESS_PATH, CONFIRMED, ApiProblem, ApiSession, batched, capturing, classify, listed_slots, open_signed_in,
+    ordered_slots, parking_floor, parking_on,
+)
 import parking_desk
 from parking_fanout import ReleaseWindow, direct_release
 from parking_notify import RenewalMail, alert_expiry, record_sign_in, session_generation
@@ -247,6 +250,71 @@ def reconcile_parked_desks(schedule, state, first, last, clock, *, submit, emit=
         return 1
 
 
+def book_parking(schedule, state, target, floors, clock, *, confirm, emit=journal):
+    """Book one whole-day space now, for a date whose release has already opened.
+
+    Tries the named floors in order, and on each only the slots Bookker lists as
+    free, one request at a time, so at most one reservation is created. The
+    result is settled by Bookker's own list, then the desk follows as after a
+    release. Without confirm it only reports what it would ask for.
+    """
+    def work(api):
+        identities = {name: api.identity(schedule.building, name)
+                      for name in dict.fromkeys((*floors, *schedule.floors))}
+        reserved = api.bookings(target, target)
+        # The daily cap counts parking on any floor.
+        if any(parking_on(row, identity, target) for identity in identities.values() for row in reserved):
+            emit({"event": "book", "target_date": target.isoformat(), "outcome": "already_booked"})
+            return "already_booked"
+        for index, name in enumerate(floors):
+            identity = identities[name]
+            free = {row.get("id") for row in api.free(identity, target).get("freeResources") or ()}
+            slots = [slot for slot in ordered_slots(identity.slots, schedule.preferred_slots) if slot[0] in free]
+            emit({"event": "availability_observed", "target_date": target.isoformat(), "floor": index,
+                  "free": len(slots)})
+            if not slots:
+                continue
+            if not confirm:
+                emit({"event": "book", "target_date": target.isoformat(), "outcome": "preview", "floor": index,
+                      "reason": "Rerun with --confirm to reserve the first free space."})
+                return "preview"
+            answer = api.reserve(identity, target, batched(slots, 1), timeout=2_000)
+            outcomes = [classify(result) for result in answer["results"]]
+            listed = listed_slots(api.bookings(target, target), identity, target)
+            if listed:
+                booking = next(iter(listed.values()))
+                emit({"event": "book", "target_date": target.isoformat(), "outcome": "confirmed", "floor": index,
+                      "requests": len(outcomes), "listed": len(listed), "booking": booking})
+                floor_ids = {identity.floor for identity in identities.values()}
+                outcome, submissions = desk_result(
+                    lambda: reconcile_desk_date(api, floor_ids, target, state, clock, keeper=booking))
+                emit({"event": "desk_reconciliation", "target_date": target.isoformat(),
+                      "outcome": outcome, "submissions": submissions})
+                return "confirmed"
+            for status in ("auth_required", "already_booked", "unknown"):
+                if status in outcomes:
+                    emit({"event": "book", "target_date": target.isoformat(), "outcome": status, "floor": index,
+                          "requests": len(outcomes)})
+                    return status
+        emit({"event": "book", "target_date": target.isoformat(), "outcome": "unavailable"})
+        return "unavailable"
+
+    with session_lock(state / f"{target}.lock", nonblocking=True) as acquired:
+        if not acquired:
+            emit({"event": "book", "target_date": target.isoformat(), "outcome": "competing"})
+            return 1
+        try:
+            outcome = with_session(state / "session.json", work)
+        except ApiProblem as problem:
+            outcome = "auth_required" if problem.expired else "error"
+            emit({"event": "book", "target_date": target.isoformat(), "outcome": outcome, "reason": problem.reason})
+        except Exception:
+            # Browser errors may contain session or account material.
+            outcome = "error"
+            emit({"event": "book", "target_date": target.isoformat(), "outcome": outcome})
+    return int(outcome not in {"confirmed", "preview", "already_booked"})
+
+
 def show_bookings(session, first, last):
     def work(api):
         for booking in api.bookings(first, last):
@@ -347,6 +415,13 @@ def main(argv=None):
     desks.add_argument("--to-date", type=iso_date, metavar="YYYY-MM-DD",
                        help="Last Madrid date to scan, inclusive. Defaults to four weeks out.")
     desks.add_argument("--confirm", action="store_true", help="Submit for real. Without this, only preview.")
+    book = commands.add_parser("book", help="Book one parking space now for a date already released")
+    book.add_argument("--date", type=iso_date, required=True, metavar="YYYY-MM-DD", help="Madrid parking date")
+    book.add_argument("--floor", action="append", metavar="FLOOR",
+                      help="Floor to try, repeatable, in order. Defaults to the production floors.")
+    book.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"))
+    book.add_argument("--allow-weekend", action="store_true", help="Allow a Saturday or Sunday date")
+    book.add_argument("--confirm", action="store_true", help="Reserve for real. Without this, only preview.")
     cancel = commands.add_parser("cancel", help="Delete one reservation by its id")
     cancel.add_argument("--booking", required=True, help="Reservation id, as `bookings` prints it")
     cancel.add_argument("--state-dir", type=Path, default=Path("/var/lib/bookker-parking"))
@@ -381,6 +456,15 @@ def main(argv=None):
             desks.error("--to-date must be today or later in Madrid")
         return reconcile_parked_desks(PRODUCTION, args.state_dir, today, args.to_date or today + timedelta(days=28),
                                       clock, submit=args.confirm)
+    if args.command == "book":
+        clock = WallClock()
+        today = clock.now().astimezone(ZONE).date()
+        if not today <= args.date <= today + timedelta(days=7):
+            book.error("--date must be from today through seven days ahead, once its release has opened")
+        if args.date.weekday() >= 5 and not args.allow_weekend:
+            book.error(f"{args.date:%A %Y-%m-%d} is a weekend day. Pass --allow-weekend to book it anyway.")
+        floors = tuple(dict.fromkeys(args.floor or PRODUCTION.floors))
+        return book_parking(PRODUCTION, args.state_dir, args.date, floors, clock, confirm=args.confirm)
     if args.command == "cancel":
         return cancel_booking(args.state_dir / "session.json", args.booking, confirm=args.confirm)
     if args.command == "save-session":

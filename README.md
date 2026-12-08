@@ -34,6 +34,18 @@ takes. `cancel` previews by default and does not open Bookker at all without
 `--confirm`.
 
 ```sh
+python3 parking_release.py book --date 2026-12-15 --floor 'Parking Torres Quevedo'
+python3 parking_release.py book --date 2026-12-15 --floor 'Parking Torres Quevedo' --confirm
+```
+
+`book` recovers a missed release: for a date from today through seven days
+ahead, it tries the given floors in order (default: the production floors), asks
+only for spaces Bookker lists as free, one request at a time, confirms the
+result in Bookings, and then books desk CS04/13 as a release would. It refuses
+weekend dates unless `--allow-weekend` is passed. Without `--confirm`, it only
+reports how many spaces are free.
+
+```sh
 python3 parking_release.py save-session
 python3 parking_release.py timer
 python3 parking_release.py notification-test

@@ -274,6 +274,7 @@ class DirectReleaseTests(unittest.TestCase):
         self.desk_mode = "available"
         self.primes = []
         self.prime_fails = False
+        self.free_ids = ["sc-08"]
 
     # --- fake Bookker -------------------------------------------------------
     def rows(self, slots):
@@ -335,7 +336,7 @@ class DirectReleaseTests(unittest.TestCase):
                 "userIsOrganizer": self.existing + self.rows(self.listed & set(self.creates))}}
         if path == parking_api.FREE_PATH:
             self.free_calls.append(arg["body"]["floorId"])
-            return {"status": 200, "json": {"freeResources": [{"id": "sc-08"}]}}
+            return {"status": 200, "json": {"freeResources": [{"id": slot} for slot in self.free_ids]}}
         if method == "DELETE" and path.startswith("/api/v2/bookings/"):
             booking = path.rsplit("/", 1)[1]
             if booking in self.cancel_fails:
@@ -720,6 +721,44 @@ class DirectReleaseTests(unittest.TestCase):
                 self.assertEqual(len(self.desk_submissions), 3)
                 self.assertFalse(pending.exists())
                 self.assertEqual((self.creates, self.cancelled), ([], []))
+
+    def book(self, *args):
+        return self.run_entry("--date", str(self.target), *args, command="book")
+
+    def test_book_previews_then_takes_one_free_fallback_space_and_its_desk(self):
+        # 2026-12-08: the release was missed signed out; book next Tuesday on Torres Quevedo afterwards.
+        self.free_ids = ["tq-10", "tq-11", "tq-15"]
+        self.accepted = self.listed = {"tq-11"}  # tq-10 goes to someone else meanwhile
+        floor = ("--floor", "Parking Torres Quevedo")
+        code, lines = self.book(*floor)
+        self.assertEqual((code, lines[-1]["outcome"], self.creates), (0, "preview", []))
+        code, lines = self.book(*floor, "--confirm")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.creates, ["tq-10", "tq-11"])  # free slots only, one at a time
+        self.assertEqual([line["outcome"] for line in lines if line["event"] in ("book", "desk_reconciliation")],
+                         ["confirmed", "booked"])
+        self.assertEqual(lines[-2]["booking"], "booking-tq-11")
+        self.assertEqual(self.free_calls, [FLOORS["Parking Torres Quevedo"]] * 2)
+        self.assertEqual(self.cancelled, [])
+
+    def test_book_respects_parking_already_held_on_any_floor(self):
+        self.existing = self.rows({"sc-08"})
+        code, lines = self.book("--floor", "Parking Torres Quevedo", "--confirm")
+        self.assertEqual((code, lines[-1]["outcome"], self.creates), (0, "already_booked", []))
+
+    def test_book_reports_a_full_floor_without_posting(self):
+        self.free_ids = []
+        code, lines = self.book("--confirm")
+        self.assertEqual((code, lines[-1]["outcome"], self.creates), (1, "unavailable", []))
+        self.assertEqual(len(self.free_calls), 2)  # both production floors were asked
+
+    def test_book_refuses_weekends_and_unreleased_dates(self):
+        for date_arg, message in (("2026-12-12", "weekend"), ("2026-12-16", "seven days"), ("2026-12-07", "seven days")):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                self.run_entry("--date", date_arg, "--confirm", command="book")
+            self.assertIn(message, stderr.getvalue())
+        self.assertEqual(self.creates, [])
 
     def test_live_test_refuses_a_weekend_parking_date(self):
         # The 2026-12-05 live test released on a Saturday and parked on Saturday 12-12.
