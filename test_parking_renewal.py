@@ -276,7 +276,11 @@ class MobileEntryPointTests(unittest.TestCase):
             self.assertEqual(self.request("HEAD", "/", identity=None)[0], 403)
             self.assertEqual(self.request("HEAD", "/"), (200, b""))
             self.assertIn(b"Start sign-in", self.request("GET", "/")[1])
-            self.assertEqual(self.request("GET", "/status")[1]["phase"], "idle")
+            idle = self.request("GET", "/status")[1]
+            self.assertEqual(idle["phase"], "idle")
+            # A healthy session says so instead of looking like it needs renewal.
+            self.assertIn("needed", idle)
+            self.assertIsNone(idle["needed"])
             self.assertEqual(self.request("POST", "/start", identity="other@example.test")[0], 403)
             self.assertEqual(self.request("POST", "/start", origin="https://elsewhere.test")[0], 403)
             self.assertEqual(self.request("GET", "/ui.js", identity=None)[0], 403)

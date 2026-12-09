@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import parking_desk
-from parking_notify import renewal_origin, sign_in_needed
+from parking_notify import renew_by_label, renewal_origin, sign_in_needed
 from bookker_common import MADRID, write_json
 from parking_schedule import ZONE
 
@@ -274,7 +274,7 @@ def sign_in_card(reason, renewal):
     return card("Bookker sign-in", KEY_ICON, "warn", "Needed", body)
 
 
-def render_page(snapshot, now, *, sign_in=None, renewal=None):
+def render_page(snapshot, now, *, sign_in=None, renewal=None, renew_by=None):
     day = now.date()
     date_label = f"{day:%A}, {day.day} {day:%B %Y}"
     failed = bool(snapshot.get("failed"))
@@ -322,7 +322,8 @@ def render_page(snapshot, now, *, sign_in=None, renewal=None):
     else:
         tone, pill, desk_text = "none", "None", f"No booking for desk {parking_desk.CODE} today"
     desk_card = card("Desk", DESK_ICON, tone, pill, f'<p class="detail">{desk_text}</p>')
-    renew_link = f'<p><a href="{escape(renewal)}/">Renew Bookker sign-in</a></p>' if renewal else ""
+    due = f" · renew by {escape(renew_by)}" if renew_by and not sign_in else ""
+    renew_link = f'<p><a href="{escape(renewal)}/">Bookker sign-in</a>{due}</p>' if renewal else ""
 
     return f"""<!doctype html>
 <html lang="en">
@@ -362,8 +363,8 @@ class DisplayHandler(BaseHTTPRequestHandler):
             status, content_type = 200, "text/html; charset=utf-8"
             state_dir = getattr(self.server, "state_dir", None)
             reason = sign_in_needed(state_dir) if state_dir else None
-            body = render_page(snapshot, now, sign_in=reason,
-                               renewal=getattr(self.server, "renewal", None)).encode("utf-8")
+            body = render_page(snapshot, now, sign_in=reason, renewal=getattr(self.server, "renewal", None),
+                               renew_by=renew_by_label(state_dir) if state_dir else None).encode("utf-8")
         else:
             booking = snapshot.get("booking") or {}
             plan = booking.get("map")

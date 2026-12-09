@@ -101,6 +101,12 @@ def sign_in_lapse(state_dir):
     return at + SIGN_IN_LIFETIME if at.tzinfo else None
 
 
+def renew_by_label(state_dir):
+    """The expected lapse as a short Madrid label, or None if unrecorded."""
+    lapse = sign_in_lapse(state_dir)
+    return f"{lapse.astimezone(ZONE):%a %d %b %H:%M}" if lapse else None
+
+
 def renewal_due(state_dir, now=None):
     """The expected lapse once it is within RENEW_AHEAD of now (or past), else None."""
     lapse = sign_in_lapse(state_dir)

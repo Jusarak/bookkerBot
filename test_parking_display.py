@@ -314,7 +314,15 @@ class SignInBannerTests(unittest.TestCase):
     def test_healthy_session_shows_only_the_footer_link(self):
         page = self.page()
         self.assertNotIn('class="renew"', page)
-        self.assertIn(f'<a href="{self.RENEWAL}/">Renew Bookker sign-in</a>', page)
+        self.assertIn(f'<a href="{self.RENEWAL}/">Bookker sign-in</a></p>', page)
+
+    def test_healthy_session_footer_names_the_renewal_date(self):
+        from datetime import datetime, timezone
+        from parking_notify import record_sign_in
+        record_sign_in(self.state, datetime(2026, 12, 8, 20, 25, 52, tzinfo=timezone.utc))
+        page = self.page()
+        self.assertNotIn('class="renew"', page)
+        self.assertIn(f'<a href="{self.RENEWAL}/">Bookker sign-in</a> · renew by Tue 15 Dec 21:25</p>', page)
 
     def test_check_marker_shows_the_banner_until_a_new_sign_in_replaces_the_session(self):
         from parking_notify import session_generation

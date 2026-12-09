@@ -28,10 +28,17 @@ let pointer;
 let timer;
 let actionInFlight = false;
 
+function idleMessage() {
+  if (state.needed) return "Sign-in needed: " + state.needed + ". " + messages.idle;
+  const due = state.renew_by ? " Renew around " + state.renew_by + "." : "";
+  return "Bookker sign-in is working. Nothing to do now." + due + " Start sign-in only to renew early.";
+}
+
 function render(next) {
   state = next;
   const active = activePhases.has(state.phase);
-  byId("status").textContent = autofillMessages[state.autofill] || messages[state.phase];
+  byId("status").textContent = autofillMessages[state.autofill]
+    || (state.phase === "idle" ? idleMessage() : messages[state.phase]);
   if (state.sign_in_host) byId("status").textContent += " The current site is " + state.sign_in_host + ".";
   byId("start").hidden = active;
   byId("viewer").hidden = state.phase !== "sign_in";

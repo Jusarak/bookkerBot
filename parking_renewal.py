@@ -16,7 +16,7 @@ from time import monotonic
 from uuid import uuid4
 
 from bookker_common import write_json
-from parking_notify import record_sign_in, renewal_origin
+from parking_notify import record_sign_in, renew_by_label, renewal_origin, sign_in_needed
 from parking_session import session_lock
 from parking_viewer import HEIGHT, KEYS, WIDTH, SignInIncomplete, validate_session
 
@@ -51,6 +51,11 @@ class Renewal:
 
     def status(self):
         state = {"phase": self.phase, "attempt": self.attempt}
+        if self.phase not in RUNNING:
+            # Say whether a sign-in is actually needed, so a healthy session does not
+            # look like a page stuck asking for renewal (2026-12-09).
+            state["needed"] = sign_in_needed(self.session.parent)
+            state["renew_by"] = renew_by_label(self.session.parent)
         autofill = getattr(self.viewer, "autofill_status", None)
         if self.phase == "sign_in" and autofill in ("submitted", "verification", "password_site", "manual", "locked"):
             state["autofill"] = autofill
